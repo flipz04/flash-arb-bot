@@ -48,22 +48,55 @@ async function checkLegCode(provider, leg, label) {
 
   console.log(`  Router code verified: ${label} (${leg.router})`);
 
-  if (leg.kind === "V2" || leg.kind === "V3" || leg.kind === "ALGEBRA") {
-    if (leg.quoter) {
-      await requireContractCode(provider, leg.quoter, `${label} quoter`);
-      console.log(`  Quoter code verified: ${label} (${leg.quoter})`);
-    }
+  if (leg.quoter) {
+    await requireContractCode(provider, leg.quoter, `${label} quoter`);
+    console.log(`  Quoter code verified: ${label} (${leg.quoter})`);
   }
 }
 
-function prepareLegForPreflight(leg) {
-  if (leg.kind !== "V3") return leg;
-
-  const fees =
+function getV3FeeTiers(leg) {
+  return (
     leg.v3FeeTiers ||
-    (leg.v3Fee !== undefined ? [leg.v3Fee] : [100, 500, 3000, 10000]);
+    (leg.v3Fee !== undefined ? [leg.v3Fee] : [100, 500, 3000, 10000])
+  );
+}
 
-  return { ...leg, v3Fee: fees[0] };
+async function preflightQuoteLeg(provider, leg, tokenIn, amountIn, label) {
+  if (leg.kind !== "V3") {
+    const amountOut = await quoteLeg(provider, leg, tokenIn, amountIn);
+
+    if (amountOut <= 0n) {
+      throw new Error(`${label}: quote returned zero.`);
+    }
+
+    return { amountOut, fee: null };
+  }
+
+  const failures = [];
+
+  for (const fee of getV3FeeTiers(leg)) {
+    try {
+      const amountOut = await quoteLeg(
+        provider,
+        { ...leg, v3Fee: fee },
+        tokenIn,
+        amountIn
+      );
+
+      if (amountOut > 0n) {
+        return { amountOut, fee };
+      }
+
+      failures.push(`fee ${fee}: zero output`);
+    } catch (err) {
+      failures.push(`fee ${fee}: ${err.shortMessage || err.message}`);
+    }
+  }
+
+  throw new Error(
+    `${label}: no configured V3 fee tier produced a valid quote. ` +
+      failures.join(" | ")
+  );
 }
 
 async function preflightPair(provider, pair) {
@@ -79,54 +112,49 @@ async function preflightPair(provider, pair) {
   await checkLegCode(provider, pair.legOut, `${pair.label} first leg`);
   await checkLegCode(provider, pair.legBack, `${pair.label} second leg`);
 
-  const legOut = prepareLegForPreflight(pair.legOut);
-  const legBack = prepareLegForPreflight(pair.legBack);
-
   const smallestTradeSize = pair.tradeSizes
     .map((size) => ({
       text: String(size),
       value: ethers.parseUnits(String(size), pair.borrowedToken.decimals),
     }))
-    .sort((a, b) => (a.value < b.value ? -1 : a.value > b.value ? 1 : 0))[0];
+    .sort((a, b) =>
+      a.value < b.value ? -1 : a.value > b.value ? 1 : 0
+    )[0];
 
   console.log(
     `  Testing both quote legs using ${smallestTradeSize.text} ${pair.borrowedToken.symbol}.`
   );
 
-  const intermediateOut = await quoteLeg(
+  const firstQuote = await preflightQuoteLeg(
     provider,
-    legOut,
+    pair.legOut,
     pair.borrowedToken.address,
-    smallestTradeSize.value
+    smallestTradeSize.value,
+    `${pair.label} first leg`
   );
-
-  if (intermediateOut <= 0n) {
-    throw new Error(`${pair.label}: first-leg quote returned zero.`);
-  }
 
   console.log(
     `  First-leg quote passed: ${ethers.formatUnits(
-      intermediateOut,
+      firstQuote.amountOut,
       pair.intermediateToken.decimals
-    )} ${pair.intermediateToken.symbol}`
+    )} ${pair.intermediateToken.symbol}` +
+      (firstQuote.fee !== null ? ` (V3 fee ${firstQuote.fee})` : "")
   );
 
-  const finalOut = await quoteLeg(
+  const secondQuote = await preflightQuoteLeg(
     provider,
-    legBack,
+    pair.legBack,
     pair.intermediateToken.address,
-    intermediateOut
+    firstQuote.amountOut,
+    `${pair.label} second leg`
   );
-
-  if (finalOut <= 0n) {
-    throw new Error(`${pair.label}: second-leg quote returned zero.`);
-  }
 
   console.log(
     `  Second-leg quote passed: ${ethers.formatUnits(
-      finalOut,
+      secondQuote.amountOut,
       pair.borrowedToken.decimals
-    )} ${pair.borrowedToken.symbol}`
+    )} ${pair.borrowedToken.symbol}` +
+      (secondQuote.fee !== null ? ` (V3 fee ${secondQuote.fee})` : "")
   );
 
   console.log(`  Preflight passed: ${pair.label}`);
@@ -136,7 +164,7 @@ function printConfiguration() {
   console.log("\n========== LOADED CONFIGURATION ==========");
 
   console.log(`DRY_RUN: ${config.dryRun}`);
-  console.log(`Pair file: bot/Pairs.json`);
+  console.log("Pair file: bot/Pairs.json");
   console.log(`Routes: ${config.pairs.length}`);
 
   for (const pair of config.pairs) {
@@ -157,13 +185,13 @@ function printConfiguration() {
 
     if (pair.legOut.kind === "V3") {
       console.log(
-        `  First-leg V3 fee tiers: ${(pair.legOut.v3FeeTiers || [pair.legOut.v3Fee]).join(", ")}`
+        `  First-leg V3 fee tiers: ${getV3FeeTiers(pair.legOut).join(", ")}`
       );
     }
 
     if (pair.legBack.kind === "V3") {
       console.log(
-        `  Second-leg V3 fee tiers: ${(pair.legBack.v3FeeTiers || [pair.legBack.v3Fee]).join(", ")}`
+        `  Second-leg V3 fee tiers: ${getV3FeeTiers(pair.legBack).join(", ")}`
       );
     }
   }
@@ -277,7 +305,9 @@ async function main() {
           config,
         });
 
-        if (outcome.submitted) submitted += 1;
+        if (outcome.submitted) {
+          submitted += 1;
+        }
       }
     }
   }
@@ -294,4 +324,3 @@ main()
     console.error("flash-arb-bot failed:", err.stack || err);
     process.exit(1);
   });
-I'm
