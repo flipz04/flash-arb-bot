@@ -1,4 +1,3 @@
-
 name: Arbitrum Sepolia diagnostics
 
 on:
@@ -21,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Check deployed contract and Aave liquidity
+      - name: Check deployed contract, Aave permissions, fee, and liquidity
         env:
           ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
           AAVE_POOL_ADDRESSES_PROVIDER: ${{ secrets.AAVE_POOL_ADDRESSES_PROVIDER }}
@@ -43,15 +42,18 @@ jobs:
             const network = await provider.getNetwork();
 
             console.log("Connected chain:", network.chainId.toString());
+
             if (network.chainId !== 421614n) {
               throw new Error("Wrong network. Expected Arbitrum Sepolia.");
             }
 
             async function checkCode(address, label) {
               const code = await provider.getCode(address);
+
               if (code === "0x") {
                 throw new Error(`${label} has no contract code: ${address}`);
               }
+
               console.log(`${label}: deployed`);
             }
 
@@ -83,6 +85,7 @@ jobs:
             ], provider);
 
             const currentPool = await addressesProvider.getPool();
+
             console.log("Provider's current pool:", currentPool);
 
             if (currentPool.toLowerCase() !== wiredPool.toLowerCase()) {
@@ -92,8 +95,18 @@ jobs:
             await checkCode(currentPool, "Aave pool");
 
             const pool = new ethers.Contract(currentPool, [
-              "function getReserveData(address) view returns (tuple(uint256 configuration,uint128 liquidityIndex,uint128 currentLiquidityRate,uint128 variableBorrowIndex,uint128 currentVariableBorrowRate,uint128 currentStableBorrowRate,uint40 lastUpdateTimestamp,uint16 id,address aTokenAddress,address stableDebtTokenAddress,address variableDebtTokenAddress,address interestRateStrategyAddress,uint128 accruedToTreasury,uint128 unbacked,uint128 isolationModeTotalDebt))"
+              "function getReserveData(address) view returns (tuple(uint256 configuration,uint128 liquidityIndex,uint128 currentLiquidityRate,uint128 variableBorrowIndex,uint128 currentVariableBorrowRate,uint128 currentStableBorrowRate,uint40 lastUpdateTimestamp,uint16 id,address aTokenAddress,address stableDebtTokenAddress,address variableDebtTokenAddress,address interestRateStrategyAddress,uint128 accruedToTreasury,uint128 unbacked,uint128 isolationModeTotalDebt))",
+              "function FLASHLOAN_PREMIUM_TOTAL() view returns (uint128)"
             ], provider);
+
+            const premiumBps = await pool.FLASHLOAN_PREMIUM_TOTAL();
+
+            console.log("\n--- Aave flash-loan fee ---");
+            console.log("Current fee:", premiumBps.toString(), "basis points");
+            console.log(
+              "Current fee percentage:",
+              `${(Number(premiumBps) / 100).toFixed(4)}%`
+            );
 
             const erc20 = [
               "function balanceOf(address) view returns (uint256)",
@@ -108,7 +121,6 @@ jobs:
 
             for (const [label, asset] of assets) {
               console.log(`\n--- Aave ${label} ---`);
-              await checkCode(asset, `${label} reserve token`);
 
               const reserve = await pool.getReserveData(asset);
               const aTokenAddress = reserve.aTokenAddress;
@@ -117,6 +129,18 @@ jobs:
                 console.log("Reserve is NOT initialized.");
                 continue;
               }
+
+              await checkCode(asset, `${label} reserve token`);
+              await checkCode(aTokenAddress, `${label} aToken`);
+
+              const configuration = BigInt(
+                reserve.configuration ?? reserve[0]
+              );
+
+              const active = ((configuration >> 56n) & 1n) === 1n;
+              const frozen = ((configuration >> 57n) & 1n) === 1n;
+              const paused = ((configuration >> 60n) & 1n) === 1n;
+              const flashloanEnabled = ((configuration >> 63n) & 1n) === 1n;
 
               const token = new ethers.Contract(asset, erc20, provider);
 
@@ -129,11 +153,32 @@ jobs:
               console.log("Symbol:", symbol);
               console.log("Decimals:", decimals.toString());
               console.log("aToken:", aTokenAddress);
+              console.log("Reserve active:", active);
+              console.log("Reserve frozen:", frozen);
+              console.log("Reserve paused:", paused);
+              console.log("Flash loans enabled:", flashloanEnabled);
+
               console.log(
                 "Underlying liquidity held by aToken:",
                 ethers.formatUnits(liquidity, decimals),
                 symbol
               );
+
+              if (!active) {
+                console.log("WARNING: Reserve is inactive.");
+              }
+
+              if (paused) {
+                console.log("WARNING: Reserve is paused.");
+              }
+
+              if (!flashloanEnabled) {
+                console.log("WARNING: Flash loans are disabled for this reserve.");
+              }
+
+              if (active && !paused && flashloanEnabled) {
+                console.log("Reserve configuration permits flash loans.");
+              }
             }
 
             console.log("\nDIAGNOSTICS COMPLETE — no transactions submitted.");
