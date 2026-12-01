@@ -1,4 +1,3 @@
-
 const { ethers } = require("ethers");
 const { quoteLeg } = require("./prices");
 const { FLASH_ARB_EXECUTOR_ABI } = require("./abis");
@@ -6,8 +5,8 @@ const { FLASH_ARB_EXECUTOR_ABI } = require("./abis");
 const BPS_DENOMINATOR = 10000n;
 const DEFAULT_V3_FEE_TIERS = [100, 500, 3000, 10000];
 
-const ETH_USD_FEED = "0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612";
-const SEQUENCER_FEED = "0xFdB631F5EE196F0ed6FAa767959853A9F217697D";
+// Chainlink ETH/USD on Arbitrum Sepolia.
+const ETH_USD_FEED = "0xd30e2101a97dcbAeBCBC04F14C3f624E67A35165";
 
 const NODE_INTERFACE_ADDRESS =
   "0x00000000000000000000000000000000000000C8";
@@ -24,30 +23,6 @@ const CHAINLINK_ABI = [
 const executorInterface = new ethers.Interface(FLASH_ARB_EXECUTOR_ABI);
 
 async function getEthUsdPrice(provider) {
-  const now = BigInt(Math.floor(Date.now() / 1000));
-
-  const sequencer = new ethers.Contract(
-    SEQUENCER_FEED,
-    CHAINLINK_ABI,
-    provider
-  );
-
-  const [, status, startedAt] = await sequencer.latestRoundData();
-
-  if (status !== 0n) {
-    throw new Error("Arbitrum sequencer is down.");
-  }
-
-  if (
-    startedAt === 0n ||
-    now <= startedAt ||
-    now - startedAt <= 3600n
-  ) {
-    throw new Error(
-      "Arbitrum sequencer recovery grace period has not passed."
-    );
-  }
-
   const feed = new ethers.Contract(
     ETH_USD_FEED,
     CHAINLINK_ABI,
@@ -55,9 +30,10 @@ async function getEthUsdPrice(provider) {
   );
 
   const [, answer, , updatedAt] = await feed.latestRoundData();
+  const now = BigInt(Math.floor(Date.now() / 1000));
 
   if (answer <= 0n) {
-    throw new Error("Chainlink returned an invalid ETH/USD price.");
+    throw new Error("Sepolia Chainlink returned an invalid ETH/USD price.");
   }
 
   if (
@@ -65,12 +41,10 @@ async function getEthUsdPrice(provider) {
     now < updatedAt ||
     now - updatedAt > 86400n
   ) {
-    throw new Error("Chainlink ETH/USD price is stale.");
+    throw new Error("Sepolia Chainlink ETH/USD price is stale.");
   }
 
-  return Number(
-    ethers.formatUnits(answer, await feed.decimals())
-  );
+  return Number(ethers.formatUnits(answer, await feed.decimals()));
 }
 
 function getFeeTiers(leg) {
@@ -88,10 +62,7 @@ function getFeeTiers(leg) {
 function withFee(leg, fee) {
   if (leg.kind !== "V3") return leg;
 
-  return {
-    ...leg,
-    v3Fee: fee,
-  };
+  return { ...leg, v3Fee: fee };
 }
 
 function withSlippage(amount, slippageBps) {
@@ -101,12 +72,7 @@ function withSlippage(amount, slippageBps) {
 }
 
 function buildLeg(leg, quotedOut, slippageBps) {
-  const dexKinds = {
-    V2: 0,
-    V3: 1,
-    ALGEBRA: 2,
-  };
-
+  const dexKinds = { V2: 0, V3: 1, ALGEBRA: 2 };
   const kind = dexKinds[leg.kind];
 
   if (kind === undefined) {
@@ -118,10 +84,7 @@ function buildLeg(leg, quotedOut, slippageBps) {
     router: leg.router,
     tokenOut: leg.tokenOut,
     v3Fee: leg.v3Fee || 0,
-    minAmountOut: withSlippage(
-      quotedOut,
-      slippageBps
-    ),
+    minAmountOut: withSlippage(quotedOut, slippageBps),
   };
 }
 
@@ -134,16 +97,8 @@ function buildTransactionData({
   config,
 }) {
   const params = {
-    leg1: buildLeg(
-      pair.legOut,
-      intermediateOut,
-      config.slippageBps
-    ),
-    leg2: buildLeg(
-      pair.legBack,
-      finalOut,
-      config.slippageBps
-    ),
+    leg1: buildLeg(pair.legOut, intermediateOut, config.slippageBps),
+    leg2: buildLeg(pair.legBack, finalOut, config.slippageBps),
     minProfit:
       (grossProfit * config.minProfitBufferBps) /
       BPS_DENOMINATOR,
@@ -152,11 +107,7 @@ function buildTransactionData({
 
   return executorInterface.encodeFunctionData(
     "startArbitrage",
-    [
-      pair.borrowedToken.address,
-      amountIn,
-      params,
-    ]
+    [pair.borrowedToken.address, amountIn, params]
   );
 }
 
@@ -172,15 +123,8 @@ async function estimateGasCostUsd({
   ethUsdPrice,
   blockTag,
 }) {
-  // The real executor address is required to estimate
-  // the actual transaction calldata.
-  if (!config.contractAddress) {
-    return null;
-  }
-
-  if (ethUsdPrice === null || gasPriceWei <= 0n) {
-    return null;
-  }
+  if (!config.contractAddress) return null;
+  if (ethUsdPrice === null || gasPriceWei <= 0n) return null;
 
   if (!ethers.isAddress(config.contractAddress)) {
     throw new Error("CONTRACT_ADDRESS is invalid.");
@@ -209,8 +153,6 @@ async function estimateGasCostUsd({
       { blockTag }
     );
 
-  // Arbitrum's gasEstimate already includes the L1
-  // posting-cost buffer expressed in L2 gas units.
   const totalGasEstimate = components.gasEstimate;
 
   if (totalGasEstimate <= 0n) {
@@ -218,12 +160,9 @@ async function estimateGasCostUsd({
   }
 
   const bufferedGasPrice =
-    (gasPriceWei *
-      BigInt(100 + config.gasPriceBufferPct)) /
-    100n;
+    (gasPriceWei * BigInt(100 + config.gasPriceBufferPct)) / 100n;
 
-  const totalCostWei =
-    totalGasEstimate * bufferedGasPrice;
+  const totalCostWei = totalGasEstimate * bufferedGasPrice;
 
   return (
     Number(ethers.formatUnits(totalCostWei, 18)) *
@@ -231,21 +170,12 @@ async function estimateGasCostUsd({
   );
 }
 
-function profitInUsd(
-  profitTokenUnits,
-  borrowedToken,
-  ethUsdPrice
-) {
+function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
   const amount = Number(
-    ethers.formatUnits(
-      profitTokenUnits,
-      borrowedToken.decimals
-    )
+    ethers.formatUnits(profitTokenUnits, borrowedToken.decimals)
   );
 
-  if (borrowedToken.isStable) {
-    return amount;
-  }
+  if (borrowedToken.isStable) return amount;
 
   if (borrowedToken.isWeth && ethUsdPrice !== null) {
     return amount * ethUsdPrice;
@@ -319,14 +249,8 @@ async function scanTradeSize({
     pair,
     tradeSizeHuman,
     quoteBlockNumber,
-    legOutFee:
-      pair.legOut.kind === "V3"
-        ? pair.legOut.v3Fee
-        : null,
-    legBackFee:
-      pair.legBack.kind === "V3"
-        ? pair.legBack.v3Fee
-        : null,
+    legOutFee: pair.legOut.kind === "V3" ? pair.legOut.v3Fee : null,
+    legBackFee: pair.legBack.kind === "V3" ? pair.legBack.v3Fee : null,
     amountIn,
     intermediateOut,
     finalOut,
@@ -350,9 +274,7 @@ async function scanPair({
   gasPriceWei,
   ethUsdPrice,
 }) {
-  const quoteBlockNumber =
-    await provider.getBlockNumber();
-
+  const quoteBlockNumber = await provider.getBlockNumber();
   const results = [];
 
   const legOutFees = getFeeTiers(pair.legOut);
