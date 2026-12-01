@@ -9,7 +9,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-/// @notice Uniswap SwapRouter02 interface.
+/// @notice Uniswap SwapRouter02 and compatible V3 router interface.
 interface ISwapRouter02Like {
     struct ExactInputSingleParams {
         address tokenIn;
@@ -27,7 +27,7 @@ interface ISwapRouter02Like {
         returns (uint256 amountOut);
 }
 
-/// @notice Camelot V3 Algebra router interface.
+/// @notice Camelot Algebra router interface.
 interface IAlgebraSwapRouterLike {
     struct ExactInputSingleParams {
         address tokenIn;
@@ -104,6 +104,8 @@ contract FlashArbExecutor is
         uint256 amount,
         ArbParams calldata params
     ) external onlyOwner nonReentrant {
+        require(borrowedToken != address(0), "INVALID_BORROW_TOKEN");
+        require(amount > 0, "INVALID_AMOUNT");
         require(block.timestamp <= params.deadline, "EXPIRED");
 
         bytes memory data = abi.encode(params);
@@ -131,6 +133,13 @@ contract FlashArbExecutor is
 
         require(block.timestamp <= arb.deadline, "EXPIRED");
 
+        // Validate the complete route before performing either swap.
+        require(arb.leg1.router != address(0), "INVALID_FIRST_ROUTER");
+        require(arb.leg2.router != address(0), "INVALID_SECOND_ROUTER");
+        require(arb.leg1.tokenOut != address(0), "INVALID_INTERMEDIATE_TOKEN");
+        require(arb.leg2.tokenOut == asset, "WRONG_RETURN_TOKEN");
+        require(arb.leg1.tokenOut != asset, "INVALID_INTERMEDIATE_TOKEN");
+
         uint256 intermediateOut = _swap(
             arb.leg1,
             asset,
@@ -152,8 +161,10 @@ contract FlashArbExecutor is
 
         uint256 profit = finalOut - totalOwed;
 
+        // Approve Aave to collect the flash-loan principal and premium.
         IERC20(asset).forceApprove(address(POOL), totalOwed);
 
+        // Send the remaining profit to the contract owner.
         if (profit > 0) {
             IERC20(asset).safeTransfer(owner(), profit);
         }
@@ -174,6 +185,10 @@ contract FlashArbExecutor is
         address tokenIn,
         uint256 amountIn
     ) internal returns (uint256) {
+        require(leg.router != address(0), "INVALID_ROUTER");
+        require(leg.tokenOut != address(0), "INVALID_TOKEN_OUT");
+        require(amountIn > 0, "ZERO_SWAP_AMOUNT");
+
         IERC20(tokenIn).forceApprove(
             leg.router,
             amountIn
@@ -194,6 +209,8 @@ contract FlashArbExecutor is
                         address(this),
                         block.timestamp
                     );
+
+            require(amounts.length >= 2, "INVALID_V2_RESULT");
 
             return amounts[amounts.length - 1];
         }
@@ -235,6 +252,9 @@ contract FlashArbExecutor is
         address token,
         address to
     ) external onlyOwner {
+        require(token != address(0), "INVALID_TOKEN");
+        require(to != address(0), "INVALID_RECIPIENT");
+
         IERC20(token).safeTransfer(
             to,
             IERC20(token).balanceOf(address(this))
@@ -244,6 +264,8 @@ contract FlashArbExecutor is
     function sweepNative(
         address payable to
     ) external onlyOwner {
+        require(to != address(0), "INVALID_RECIPIENT");
+
         (bool success, ) = to.call{
             value: address(this).balance
         }("");
