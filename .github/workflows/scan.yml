@@ -31,7 +31,7 @@ jobs:
 
       - name: Validate configuration and scan
         env:
-          ARBITRUM_RPC_URL: https://arb1.arbitrum.io/rpc
+          ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
           DRY_RUN: "true"
           AAVE_FLASH_LOAN_PREMIUM_BPS: "5"
           MIN_PROFIT_USD: "5"
