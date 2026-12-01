@@ -2,9 +2,8 @@ const { ethers } = require("ethers");
 const { quoteLeg, quoteV2, quoteV3 } = require("./prices");
 
 const BPS_DENOMINATOR = 10000n;
+const V3_FEE_TIERS = [100, 500, 3000, 10000];
 
-/// Quotes 1 WETH -> a reference stablecoin on a live DEX pool, so gas costs and profit can be
-/// priced in USD without paying for an external price API. Returns null if ethUsdRoute isn't set.
 async function getEthUsdPrice(provider, ethUsdRoute) {
   if (!ethUsdRoute) return null;
 
@@ -17,7 +16,6 @@ async function getEthUsdPrice(provider, ethUsdRoute) {
   return Number(ethers.formatUnits(out, ethUsdRoute.usdcDecimals));
 }
 
-/// Estimates the USD cost of submitting the arbitrage transaction.
 function estimateGasCostUsd({ gasPriceWei, gasLimit, gasPriceBufferPct, ethUsdPrice }) {
   if (ethUsdPrice === null) return null;
   const bufferedGasPrice = (gasPriceWei * BigInt(100 + gasPriceBufferPct)) / 100n;
@@ -25,7 +23,6 @@ function estimateGasCostUsd({ gasPriceWei, gasLimit, gasPriceBufferPct, ethUsdPr
   return Number(ethers.formatUnits(gasCostWei, 18)) * ethUsdPrice;
 }
 
-/// Converts a raw profit amount (in borrowedToken units) into USD, when possible.
 function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
   const asFloat = Number(ethers.formatUnits(profitTokenUnits, borrowedToken.decimals));
   if (borrowedToken.isStable) return asFloat;
@@ -33,7 +30,6 @@ function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
   return null;
 }
 
-/// Scans one configured trade size for one pair and returns an opportunity descriptor.
 async function scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceWei, ethUsdPrice }) {
   const amountIn = ethers.parseUnits(tradeSizeHuman, pair.borrowedToken.decimals);
 
@@ -50,14 +46,20 @@ async function scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceW
     gasPriceBufferPct: config.gasPriceBufferPct,
     ethUsdPrice,
   });
-  const grossProfitUsd = profitInUsd(grossProfit, pair.borrowedToken, ethUsdPrice);
-  const netProfitUsd = grossProfitUsd !== null && gasCostUsd !== null ? grossProfitUsd - gasCostUsd : null;
 
-  const meetsUsdThreshold = netProfitUsd !== null ? netProfitUsd >= config.minProfitUsd : grossProfit > 0n;
+  const grossProfitUsd = profitInUsd(grossProfit, pair.borrowedToken, ethUsdPrice);
+  const netProfitUsd = grossProfitUsd !== null && gasCostUsd !== null
+    ? grossProfitUsd - gasCostUsd
+    : null;
+
+  const meetsUsdThreshold = netProfitUsd !== null
+    ? netProfitUsd >= config.minProfitUsd
+    : grossProfit > 0n;
 
   return {
     pair,
     tradeSizeHuman,
+    feeTier: pair.legBack.kind === "V3" ? pair.legBack.v3Fee : null,
     amountIn,
     intermediateOut,
     finalOut,
@@ -71,16 +73,47 @@ async function scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceW
   };
 }
 
-/// Scans every configured trade size for a pair and returns only the results worth logging.
 async function scanPair({ provider, pair, config, gasPriceWei, ethUsdPrice }) {
   const results = [];
-  for (const tradeSizeHuman of pair.tradeSizes) {
-    try {
-      results.push(await scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceWei, ethUsdPrice }));
-    } catch (err) {
-      results.push({ pair, tradeSizeHuman, error: err.message });
+
+  const feeTiers = pair.legBack.kind === "V3"
+    ? V3_FEE_TIERS
+    : [pair.legBack.v3Fee];
+
+  for (const feeTier of feeTiers) {
+    const candidatePair = pair.legBack.kind === "V3"
+      ? {
+          ...pair,
+          legBack: {
+            ...pair.legBack,
+            v3Fee: feeTier,
+          },
+        }
+      : pair;
+
+    for (const tradeSizeHuman of pair.tradeSizes) {
+      try {
+        results.push(
+          await scanTradeSize({
+            provider,
+            pair: candidatePair,
+            tradeSizeHuman,
+            config,
+            gasPriceWei,
+            ethUsdPrice,
+          })
+        );
+      } catch (err) {
+        results.push({
+          pair: candidatePair,
+          tradeSizeHuman,
+          feeTier,
+          error: err.message,
+        });
+      }
     }
   }
+
   return results.sort((a, b) => {
     if (a.error) return 1;
     if (b.error) return -1;
