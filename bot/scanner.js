@@ -5,22 +5,52 @@ const { quoteLeg } = require("./prices");
 const BPS_DENOMINATOR = 10000n;
 const DEFAULT_V3_FEE_TIERS = [100, 500, 3000, 10000];
 
-async function getEthUsdPrice(provider, ethUsdRoute) {
-  if (!ethUsdRoute) return null;
+const ETH_USD_FEED = "0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612";
+const SEQUENCER_FEED = "0xFdB631F5EE196F0ed6FAa767959853A9F217697D";
 
-  const oneEth = ethers.parseUnits("1", 18);
+const CHAINLINK_ABI = [
+  "function decimals() view returns (uint8)",
+  "function latestRoundData() view returns (uint80,int256,uint256,uint256,uint80)"
+];
 
-  const out = await quoteLeg(
-    provider,
-    {
-      ...ethUsdRoute,
-      tokenOut: ethUsdRoute.usdc,
-    },
-    ethUsdRoute.weth,
-    oneEth
+async function getEthUsdPrice(provider) {
+  const now = BigInt(Math.floor(Date.now() / 1000));
+
+  const sequencer = new ethers.Contract(
+    SEQUENCER_FEED,
+    CHAINLINK_ABI,
+    provider
   );
 
-  return Number(ethers.formatUnits(out, ethUsdRoute.usdcDecimals));
+  const [, status, startedAt] = await sequencer.latestRoundData();
+
+  if (status !== 0n) {
+    throw new Error("Arbitrum sequencer is down.");
+  }
+
+  if (startedAt === 0n || now <= startedAt || now - startedAt <= 3600n) {
+    throw new Error("Arbitrum sequencer recovery grace period has not passed.");
+  }
+
+  const feed = new ethers.Contract(
+    ETH_USD_FEED,
+    CHAINLINK_ABI,
+    provider
+  );
+
+  const [, answer, , updatedAt] = await feed.latestRoundData();
+
+  if (answer <= 0n) {
+    throw new Error("Chainlink returned an invalid ETH/USD price.");
+  }
+
+  if (updatedAt === 0n || now - updatedAt > 86400n) {
+    throw new Error("Chainlink ETH/USD price is stale.");
+  }
+
+  const decimals = await feed.decimals();
+
+  return Number(ethers.formatUnits(answer, decimals));
 }
 
 function getFeeTiers(leg) {
@@ -133,7 +163,6 @@ async function scanTradeSize({
     gasCostUsd,
     netProfitUsd,
 
-    // Fail closed: no USD gas estimate means no opportunity classification.
     isOpportunity:
       grossProfit > 0n &&
       netProfitUsd !== null &&
