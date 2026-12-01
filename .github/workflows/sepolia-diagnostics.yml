@@ -49,7 +49,9 @@ jobs:
 
             async function checkCode(address, label) {
               const code = await provider.getCode(address);
-              if (code === "0x") throw new Error(`${label} has no contract code: ${address}`);
+              if (code === "0x") {
+                throw new Error(`${label} has no contract code: ${address}`);
+              }
               console.log(`${label}: deployed`);
             }
 
@@ -117,18 +119,21 @@ jobs:
               }
 
               const token = new ethers.Contract(asset, erc20, provider);
-              const aToken = new ethers.Contract(aTokenAddress, erc20, provider);
 
               const [symbol, decimals, liquidity] = await Promise.all([
                 token.symbol(),
                 token.decimals(),
-                aToken.balanceOf(currentPool)
+                token.balanceOf(aTokenAddress)
               ]);
 
               console.log("Symbol:", symbol);
               console.log("Decimals:", decimals.toString());
               console.log("aToken:", aTokenAddress);
-              console.log("Available liquidity:", ethers.formatUnits(liquidity, decimals), symbol);
+              console.log(
+                "Underlying liquidity held by aToken:",
+                ethers.formatUnits(liquidity, decimals),
+                symbol
+              );
             }
 
             console.log("\nDIAGNOSTICS COMPLETE — no transactions submitted.");
