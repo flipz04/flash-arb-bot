@@ -19,7 +19,9 @@ async function main() {
   console.log(`Connected chain ID: ${network.chainId}`);
 
   if (network.chainId !== 42161n) {
-    throw new Error(`Wrong chain. Expected Arbitrum One (42161), got ${network.chainId}.`);
+    throw new Error(
+      `Wrong chain. Expected Arbitrum One (42161), got ${network.chainId}.`
+    );
   }
 
   const feeData = await provider.getFeeData();
@@ -29,17 +31,27 @@ async function main() {
 
   try {
     ethUsdPrice = await getEthUsdPrice(provider, config.ethUsdRoute);
-  } catch (err) {
-    console.error("ETH/USD quote failed:", err.shortMessage || err.message);
-  }
 
-  if (ethUsdPrice !== null) {
+    if (!Number.isFinite(ethUsdPrice) || ethUsdPrice <= 0) {
+      throw new Error(`Invalid ETH/USD price returned: ${ethUsdPrice}`);
+    }
+
     console.log(`Reference price: 1 WETH ~= $${ethUsdPrice.toFixed(2)}`);
-  } else {
-    console.log("ETH/USD unavailable. Gross quotes will be logged, but no opportunity will be submitted.");
+  } catch (err) {
+    console.error("\n========== ETH/USD QUOTE FAILURE ==========");
+    console.error(err.stack || err);
+    console.error("============================================\n");
   }
 
-  console.log(`Gas price: ${ethers.formatUnits(gasPriceWei, "gwei")} gwei`);
+  if (ethUsdPrice === null) {
+    console.log(
+      "ETH/USD unavailable. No opportunities can be classified or submitted."
+    );
+  }
+
+  console.log(
+    `Gas price: ${ethers.formatUnits(gasPriceWei, "gwei")} gwei`
+  );
 
   let scanned = 0;
   let opportunities = 0;
@@ -74,9 +86,10 @@ async function main() {
         pair.borrowedToken.decimals
       );
 
-      const net = result.netProfitUsd === null
-        ? "USD net unavailable"
-        : `net $${result.netProfitUsd.toFixed(4)}`;
+      const net =
+        result.netProfitUsd === null
+          ? "USD net unavailable"
+          : `net $${result.netProfitUsd.toFixed(4)}`;
 
       console.log(
         `  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: ` +
@@ -107,6 +120,6 @@ async function main() {
 main()
   .then(() => process.exit(0))
   .catch((err) => {
-    console.error("flash-arb-bot scan failed:", err);
+    console.error("flash-arb-bot scan failed:", err.stack || err);
     process.exit(1);
   });
