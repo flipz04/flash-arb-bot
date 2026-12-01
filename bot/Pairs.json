@@ -1,228 +1,62 @@
 [
   {
-    "label": "WETH-USDC Camelot-to-Uniswap",
+    "label": "Sepolia WETH-USDC V3 500-to-3000",
     "borrowedToken": {
-      "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+      "address": "0x1dF462e2712496373A347f8ad10802a5E95f053D",
       "decimals": 18,
       "symbol": "WETH",
       "isWeth": true
     },
     "intermediateToken": {
-      "address": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
-      "decimals": 6,
-      "symbol": "USDC",
-      "isStable": true
-    },
-    "legOut": {
-      "kind": "ALGEBRA",
-      "router": "0x1f721e2e82f6676fce4ea07a5958cf098d339e18",
-      "quoter": "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
-      "tokenOut": "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
-    },
-    "legBack": {
-      "kind": "V3",
-      "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
-      "quoter": "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
-      "tokenOut": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "v3FeeTiers": [100, 500, 3000, 10000]
-    },
-    "tradeSizes": ["0.00025", "0.0005", "0.001", "0.0025"]
-  },
-  {
-    "label": "WETH-USDC Uniswap-to-Camelot",
-    "borrowedToken": {
-      "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "decimals": 18,
-      "symbol": "WETH",
-      "isWeth": true
-    },
-    "intermediateToken": {
-      "address": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+      "address": "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d",
       "decimals": 6,
       "symbol": "USDC",
       "isStable": true
     },
     "legOut": {
       "kind": "V3",
-      "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
-      "quoter": "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
-      "tokenOut": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
-      "v3FeeTiers": [100, 500, 3000, 10000]
+      "router": "0x101F443B4d1b059569D643917553c771E1b9663E",
+      "quoter": "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B",
+      "tokenOut": "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d",
+      "v3FeeTiers": [500]
     },
     "legBack": {
-      "kind": "ALGEBRA",
-      "router": "0x1f721e2e82f6676fce4ea07a5958cf098d339e18",
-      "quoter": "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
-      "tokenOut": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
+      "kind": "V3",
+      "router": "0x101F443B4d1b059569D643917553c771E1b9663E",
+      "quoter": "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B",
+      "tokenOut": "0x1dF462e2712496373A347f8ad10802a5E95f053D",
+      "v3FeeTiers": [3000]
     },
-    "tradeSizes": ["0.00025", "0.0005", "0.001", "0.0025"]
+    "tradeSizes": ["0.0001", "0.00025", "0.0005"]
   },
   {
-    "label": "WETH-WBTC Camelot-to-Uniswap",
+    "label": "Sepolia WETH-USDC V3 3000-to-500",
     "borrowedToken": {
-      "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+      "address": "0x1dF462e2712496373A347f8ad10802a5E95f053D",
       "decimals": 18,
       "symbol": "WETH",
       "isWeth": true
     },
     "intermediateToken": {
-      "address": "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f",
-      "decimals": 8,
-      "symbol": "WBTC"
-    },
-    "legOut": {
-      "kind": "ALGEBRA",
-      "router": "0x1f721e2e82f6676fce4ea07a5958cf098d339e18",
-      "quoter": "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
-      "tokenOut": "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f"
-    },
-    "legBack": {
-      "kind": "V3",
-      "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
-      "quoter": "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
-      "tokenOut": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "v3FeeTiers": [100, 500, 3000, 10000]
-    },
-    "tradeSizes": ["0.00025", "0.0005", "0.001", "0.0025"]
-  },
-  {
-    "label": "WETH-WBTC Uniswap-to-Camelot",
-    "borrowedToken": {
-      "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "decimals": 18,
-      "symbol": "WETH",
-      "isWeth": true
-    },
-    "intermediateToken": {
-      "address": "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f",
-      "decimals": 8,
-      "symbol": "WBTC"
+      "address": "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d",
+      "decimals": 6,
+      "symbol": "USDC",
+      "isStable": true
     },
     "legOut": {
       "kind": "V3",
-      "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
-      "quoter": "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
-      "tokenOut": "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f",
-      "v3FeeTiers": [100, 500, 3000, 10000]
-    },
-    "legBack": {
-      "kind": "ALGEBRA",
-      "router": "0x1f721e2e82f6676fce4ea07a5958cf098d339e18",
-      "quoter": "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
-      "tokenOut": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
-    },
-    "tradeSizes": ["0.00025", "0.0005", "0.001", "0.0025"]
-  },
-  {
-    "label": "WETH-ARB Camelot-to-Uniswap",
-    "borrowedToken": {
-      "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "decimals": 18,
-      "symbol": "WETH",
-      "isWeth": true
-    },
-    "intermediateToken": {
-      "address": "0x912ce59144191c1204e64559fe8253a0e49e6548",
-      "decimals": 18,
-      "symbol": "ARB"
-    },
-    "legOut": {
-      "kind": "ALGEBRA",
-      "router": "0x1f721e2e82f6676fce4ea07a5958cf098d339e18",
-      "quoter": "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
-      "tokenOut": "0x912ce59144191c1204e64559fe8253a0e49e6548"
+      "router": "0x101F443B4d1b059569D643917553c771E1b9663E",
+      "quoter": "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B",
+      "tokenOut": "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d",
+      "v3FeeTiers": [3000]
     },
     "legBack": {
       "kind": "V3",
-      "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
-      "quoter": "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
-      "tokenOut": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "v3FeeTiers": [100, 500, 3000, 10000]
+      "router": "0x101F443B4d1b059569D643917553c771E1b9663E",
+      "quoter": "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B",
+      "tokenOut": "0x1dF462e2712496373A347f8ad10802a5E95f053D",
+      "v3FeeTiers": [500]
     },
-    "tradeSizes": ["0.00025", "0.0005", "0.001", "0.0025"]
-  },
-  {
-    "label": "WETH-ARB Uniswap-to-Camelot",
-    "borrowedToken": {
-      "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "decimals": 18,
-      "symbol": "WETH",
-      "isWeth": true
-    },
-    "intermediateToken": {
-      "address": "0x912ce59144191c1204e64559fe8253a0e49e6548",
-      "decimals": 18,
-      "symbol": "ARB"
-    },
-    "legOut": {
-      "kind": "V3",
-      "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
-      "quoter": "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
-      "tokenOut": "0x912ce59144191c1204e64559fe8253a0e49e6548",
-      "v3FeeTiers": [100, 500, 3000, 10000]
-    },
-    "legBack": {
-      "kind": "ALGEBRA",
-      "router": "0x1f721e2e82f6676fce4ea07a5958cf098d339e18",
-      "quoter": "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
-      "tokenOut": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
-    },
-    "tradeSizes": ["0.00025", "0.0005", "0.001", "0.0025"]
-  },
-  {
-    "label": "WETH-LINK Camelot-to-Uniswap",
-    "borrowedToken": {
-      "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "decimals": 18,
-      "symbol": "WETH",
-      "isWeth": true
-    },
-    "intermediateToken": {
-      "address": "0xf97f4df75117a78c1a5a0dbb814af92458539fb4",
-      "decimals": 18,
-      "symbol": "LINK"
-    },
-    "legOut": {
-      "kind": "ALGEBRA",
-      "router": "0x1f721e2e82f6676fce4ea07a5958cf098d339e18",
-      "quoter": "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
-      "tokenOut": "0xf97f4df75117a78c1a5a0dbb814af92458539fb4"
-    },
-    "legBack": {
-      "kind": "V3",
-      "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
-      "quoter": "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
-      "tokenOut": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "v3FeeTiers": [100, 500, 3000, 10000]
-    },
-    "tradeSizes": ["0.00025", "0.0005", "0.001", "0.0025"]
-  },
-  {
-    "label": "WETH-LINK Uniswap-to-Camelot",
-    "borrowedToken": {
-      "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-      "decimals": 18,
-      "symbol": "WETH",
-      "isWeth": true
-    },
-    "intermediateToken": {
-      "address": "0xf97f4df75117a78c1a5a0dbb814af92458539fb4",
-      "decimals": 18,
-      "symbol": "LINK"
-    },
-    "legOut": {
-      "kind": "V3",
-      "router": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
-      "quoter": "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
-      "tokenOut": "0xf97f4df75117a78c1a5a0dbb814af92458539fb4",
-      "v3FeeTiers": [100, 500, 3000, 10000]
-    },
-    "legBack": {
-      "kind": "ALGEBRA",
-      "router": "0x1f721e2e82f6676fce4ea07a5958cf098d339e18",
-      "quoter": "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
-      "tokenOut": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
-    },
-    "tradeSizes": ["0.00025", "0.0005", "0.001", "0.0025"]
+    "tradeSizes": ["0.0001", "0.00025", "0.0005"]
   }
 ]
