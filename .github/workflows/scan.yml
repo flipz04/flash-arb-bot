@@ -13,6 +13,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
 
@@ -21,115 +22,18 @@ jobs:
           node-version: "20"
           cache: "npm"
 
-      - run: npm ci
+      - name: Install dependencies
+        run: npm ci
 
-      - name: Compile Solidity contract
+      - name: Compile Solidity
         run: npm run compile
 
-      - name: Diagnose Uniswap V3 pools
+      - name: Run contract tests
+        run: npm test
+
+      - name: Validate configuration and scan
         env:
-          ARBITRUM_SEPOLIA_RPC_URL: https://arb1.arbitrum.io/rpc
-          PAIRS_CONFIG_JSON: ${{ secrets.PAIRS_CONFIG_JSON }}
-        run: |
-          node <<'NODE'
-          const { ethers } = require("ethers");
-
-          async function main() {
-            const provider = new ethers.JsonRpcProvider(
-              process.env.ARBITRUM_SEPOLIA_RPC_URL
-            );
-
-            const network = await provider.getNetwork();
-            console.log("Chain ID:", network.chainId.toString());
-
-            if (network.chainId !== 42161n) {
-              throw new Error("Wrong network. Expected Arbitrum One.");
-            }
-
-            const pairs = JSON.parse(process.env.PAIRS_CONFIG_JSON);
-
-            const factoryAddress =
-              "0x1F98431c8aD98523631AE4a59f267346ea31F984";
-
-            const factory = new ethers.Contract(
-              factoryAddress,
-              [
-                "function getPool(address tokenA,address tokenB,uint24 fee) view returns (address pool)"
-              ],
-              provider
-            );
-
-            const poolAbi = [
-              "function liquidity() view returns (uint128)",
-              "function token0() view returns (address)",
-              "function token1() view returns (address)"
-            ];
-
-            for (const pair of pairs) {
-              const tokenIn = pair.intermediateToken.address;
-              const tokenOut = pair.legBack.tokenOut;
-
-              console.log("\nPair:", pair.label);
-              console.log("Return leg:", pair.legBack.kind);
-              console.log("Configured v3Fee:", pair.legBack.v3Fee);
-              console.log("Token in:", tokenIn);
-              console.log("Token out:", tokenOut);
-
-              if (pair.legBack.kind !== "V3") {
-                console.log("Return leg is not V3; skipping.");
-                continue;
-              }
-
-              for (const fee of [100, 500, 3000, 10000]) {
-                try {
-                  const poolAddress = await factory.getPool(
-                    tokenIn,
-                    tokenOut,
-                    fee
-                  );
-
-                  if (poolAddress === ethers.ZeroAddress) {
-                    console.log(`Fee ${fee}: NO POOL`);
-                    continue;
-                  }
-
-                  const pool = new ethers.Contract(
-                    poolAddress,
-                    poolAbi,
-                    provider
-                  );
-
-                  const [liquidity, token0, token1] =
-                    await Promise.all([
-                      pool.liquidity(),
-                      pool.token0(),
-                      pool.token1()
-                    ]);
-
-                  console.log(`Fee ${fee}: POOL FOUND`);
-                  console.log("Address:", poolAddress);
-                  console.log("Liquidity:", liquidity.toString());
-                  console.log("Token0:", token0);
-                  console.log("Token1:", token1);
-                } catch (error) {
-                  console.log(
-                    `Fee ${fee}: ERROR`,
-                    error.shortMessage || error.message
-                  );
-                }
-              }
-            }
-          }
-
-          main().catch(error => {
-            console.error(error);
-            process.exit(1);
-          });
-          NODE
-
-      - name: Run scanner
-        env:
-          ARBITRUM_SEPOLIA_RPC_URL: https://arb1.arbitrum.io/rpc
+          ARBITRUM_RPC_URL: https://arb1.arbitrum.io/rpc
           DRY_RUN: "true"
           PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
           CONTRACT_ADDRESS: ${{ secrets.CONTRACT_ADDRESS }}
