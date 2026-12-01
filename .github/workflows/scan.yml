@@ -2,8 +2,6 @@
 name: Flash arb scan
 
 on:
-  schedule:
-    - cron: "*/10 * * * *"
   workflow_dispatch: {}
 
 concurrency:
@@ -35,14 +33,10 @@ jobs:
         env:
           ARBITRUM_RPC_URL: https://arb1.arbitrum.io/rpc
           DRY_RUN: "true"
-          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
-          CONTRACT_ADDRESS: ${{ secrets.CONTRACT_ADDRESS }}
-          AAVE_FLASH_LOAN_PREMIUM_BPS: ${{ secrets.AAVE_FLASH_LOAN_PREMIUM_BPS || '5' }}
-          MIN_PROFIT_USD: ${{ secrets.MIN_PROFIT_USD || '5' }}
-          MIN_PROFIT_BUFFER_BPS: ${{ secrets.MIN_PROFIT_BUFFER_BPS || '5000' }}
-          SLIPPAGE_BPS: ${{ secrets.SLIPPAGE_BPS || '50' }}
-          GAS_LIMIT_ESTIMATE: ${{ secrets.GAS_LIMIT_ESTIMATE || '700000' }}
-          GAS_PRICE_BUFFER_PCT: ${{ secrets.GAS_PRICE_BUFFER_PCT || '20' }}
-          ETH_USD_ROUTE_JSON: ${{ secrets.ETH_USD_ROUTE_JSON }}
-          PAIRS_CONFIG_JSON: ${{ secrets.PAIRS_CONFIG_JSON }}
-        run: PAIRS_CONFIG_JSON="${PAIRS_CONFIG_JSON:-$(cat bot/Pairs.json)}" npm run scan
+          AAVE_FLASH_LOAN_PREMIUM_BPS: "5"
+          MIN_PROFIT_USD: "5"
+          MIN_PROFIT_BUFFER_BPS: "5000"
+          SLIPPAGE_BPS: "50"
+          GAS_LIMIT_ESTIMATE: "700000"
+          GAS_PRICE_BUFFER_PCT: "20"
+        run: npm run scan
