@@ -16,41 +16,23 @@ const CHAINLINK_ABI = [
 async function getEthUsdPrice(provider) {
   const now = BigInt(Math.floor(Date.now() / 1000));
 
-  const sequencer = new ethers.Contract(
-    SEQUENCER_FEED,
-    CHAINLINK_ABI,
-    provider
-  );
-
+  const sequencer = new ethers.Contract(SEQUENCER_FEED, CHAINLINK_ABI, provider);
   const [, status, startedAt] = await sequencer.latestRoundData();
 
-  if (status !== 0n) {
-    throw new Error("Arbitrum sequencer is down.");
-  }
-
+  if (status !== 0n) throw new Error("Arbitrum sequencer is down.");
   if (startedAt === 0n || now <= startedAt || now - startedAt <= 3600n) {
     throw new Error("Arbitrum sequencer recovery grace period has not passed.");
   }
 
-  const feed = new ethers.Contract(
-    ETH_USD_FEED,
-    CHAINLINK_ABI,
-    provider
-  );
-
+  const feed = new ethers.Contract(ETH_USD_FEED, CHAINLINK_ABI, provider);
   const [, answer, , updatedAt] = await feed.latestRoundData();
 
-  if (answer <= 0n) {
-    throw new Error("Chainlink returned an invalid ETH/USD price.");
-  }
-
+  if (answer <= 0n) throw new Error("Chainlink returned an invalid ETH/USD price.");
   if (updatedAt === 0n || now - updatedAt > 86400n) {
     throw new Error("Chainlink ETH/USD price is stale.");
   }
 
-  const decimals = await feed.decimals();
-
-  return Number(ethers.formatUnits(answer, decimals));
+  return Number(ethers.formatUnits(answer, await feed.decimals()));
 }
 
 function getFeeTiers(leg) {
@@ -78,9 +60,9 @@ function estimateGasCostUsd({
   const bufferedGasPrice =
     (gasPriceWei * BigInt(100 + gasPriceBufferPct)) / 100n;
 
-  const gasCostWei = bufferedGasPrice * gasLimit;
-
-  return Number(ethers.formatUnits(gasCostWei, 18)) * ethUsdPrice;
+  return Number(
+    ethers.formatUnits(bufferedGasPrice * gasLimit, 18)
+  ) * ethUsdPrice;
 }
 
 function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
@@ -89,10 +71,7 @@ function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
   );
 
   if (borrowedToken.isStable) return amount;
-
-  if (borrowedToken.isWeth && ethUsdPrice !== null) {
-    return amount * ethUsdPrice;
-  }
+  if (borrowedToken.isWeth && ethUsdPrice !== null) return amount * ethUsdPrice;
 
   return null;
 }
@@ -104,6 +83,7 @@ async function scanTradeSize({
   config,
   gasPriceWei,
   ethUsdPrice,
+  quoteBlockNumber,
 }) {
   const amountIn = ethers.parseUnits(
     tradeSizeHuman,
@@ -114,14 +94,16 @@ async function scanTradeSize({
     provider,
     pair.legOut,
     pair.borrowedToken.address,
-    amountIn
+    amountIn,
+    quoteBlockNumber
   );
 
   const finalOut = await quoteLeg(
     provider,
     pair.legBack,
     pair.intermediateToken.address,
-    intermediateOut
+    intermediateOut,
+    quoteBlockNumber
   );
 
   const premium =
@@ -151,6 +133,7 @@ async function scanTradeSize({
   return {
     pair,
     tradeSizeHuman,
+    quoteBlockNumber,
     legOutFee: pair.legOut.kind === "V3" ? pair.legOut.v3Fee : null,
     legBackFee: pair.legBack.kind === "V3" ? pair.legBack.v3Fee : null,
     amountIn,
@@ -162,7 +145,6 @@ async function scanTradeSize({
     grossProfitUsd,
     gasCostUsd,
     netProfitUsd,
-
     isOpportunity:
       grossProfit > 0n &&
       netProfitUsd !== null &&
@@ -177,6 +159,7 @@ async function scanPair({
   gasPriceWei,
   ethUsdPrice,
 }) {
+  const quoteBlockNumber = await provider.getBlockNumber();
   const results = [];
 
   const legOutFees = getFeeTiers(pair.legOut);
@@ -192,20 +175,20 @@ async function scanPair({
 
       for (const tradeSizeHuman of pair.tradeSizes) {
         try {
-          results.push(
-            await scanTradeSize({
-              provider,
-              pair: candidatePair,
-              tradeSizeHuman,
-              config,
-              gasPriceWei,
-              ethUsdPrice,
-            })
-          );
+          results.push(await scanTradeSize({
+            provider,
+            pair: candidatePair,
+            tradeSizeHuman,
+            config,
+            gasPriceWei,
+            ethUsdPrice,
+            quoteBlockNumber,
+          }));
         } catch (err) {
           results.push({
             pair: candidatePair,
             tradeSizeHuman,
+            quoteBlockNumber,
             legOutFee: outFee,
             legBackFee: backFee,
             error: err.shortMessage || err.message,
@@ -220,11 +203,8 @@ async function scanPair({
     if (!a.error && b.error) return -1;
     if (a.error && b.error) return 0;
 
-    return a.grossProfit > b.grossProfit
-      ? -1
-      : a.grossProfit < b.grossProfit
-        ? 1
-        : 0;
+    return a.grossProfit > b.grossProfit ? -1 :
+      a.grossProfit < b.grossProfit ? 1 : 0;
   });
 }
 
