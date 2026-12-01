@@ -12,7 +12,7 @@ async function getEthUsdPrice(provider, ethUsdRoute) {
   const out =
     ethUsdRoute.kind === "V2"
       ? await quoteV2(provider, ethUsdRoute.router, ethUsdRoute.weth, ethUsdRoute.usdc, oneEth)
-      : await quoteV3(provider, ethUsdRoute.router, ethUsdRoute.weth, ethUsdRoute.usdc, ethUsdRoute.fee, oneEth);
+      : await quoteV3(provider, ethUsdRoute.quoter, ethUsdRoute.weth, ethUsdRoute.usdc, ethUsdRoute.fee, oneEth);
 
   return Number(ethers.formatUnits(out, ethUsdRoute.usdcDecimals));
 }
@@ -26,8 +26,6 @@ function estimateGasCostUsd({ gasPriceWei, gasLimit, gasPriceBufferPct, ethUsdPr
 }
 
 /// Converts a raw profit amount (in borrowedToken units) into USD, when possible.
-/// Returns null when the borrowed token is neither a stablecoin nor WETH, since that's the only
-/// case this bot can price without an external feed - see README "Configuring pairs & DEXs".
 function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
   const asFloat = Number(ethers.formatUnits(profitTokenUnits, borrowedToken.decimals));
   if (borrowedToken.isStable) return asFloat;
@@ -35,8 +33,7 @@ function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
   return null;
 }
 
-/// Scans one configured trade size for one pair and returns an opportunity descriptor
-/// (profitable or not) - never throws for "just not profitable", only for real errors.
+/// Scans one configured trade size for one pair and returns an opportunity descriptor.
 async function scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceWei, ethUsdPrice }) {
   const amountIn = ethers.parseUnits(tradeSizeHuman, pair.borrowedToken.decimals);
 
@@ -45,7 +42,7 @@ async function scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceW
 
   const premium = (amountIn * config.aaveFlashLoanPremiumBps) / BPS_DENOMINATOR;
   const owed = amountIn + premium;
-  const grossProfit = finalOut - owed; // bigint, may be negative
+  const grossProfit = finalOut - owed;
 
   const gasCostUsd = estimateGasCostUsd({
     gasPriceWei,
@@ -74,8 +71,7 @@ async function scanTradeSize({ provider, pair, tradeSizeHuman, config, gasPriceW
   };
 }
 
-/// Scans every configured trade size for a pair and returns only the results worth logging,
-/// sorted with the best (highest net-of-fee output) first.
+/// Scans every configured trade size for a pair and returns only the results worth logging.
 async function scanPair({ provider, pair, config, gasPriceWei, ethUsdPrice }) {
   const results = [];
   for (const tradeSizeHuman of pair.tradeSizes) {
