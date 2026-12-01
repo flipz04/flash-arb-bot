@@ -1,3 +1,4 @@
+
 const { ethers } = require("ethers");
 const { FLASH_ARB_EXECUTOR_ABI } = require("./abis");
 
@@ -5,12 +6,20 @@ const BPS_DENOMINATOR = 10000n;
 const DEX_KIND = { V2: 0, V3: 1, ALGEBRA: 2 };
 
 function withSlippage(amount, slippageBps) {
+  if (slippageBps < 0n || slippageBps > BPS_DENOMINATOR) {
+    throw new Error("Invalid slippage setting.");
+  }
+
   return (amount * (BPS_DENOMINATOR - slippageBps)) / BPS_DENOMINATOR;
 }
 
 function buildLeg(leg, quotedOut, slippageBps) {
   const kind = DEX_KIND[leg.kind];
-  if (kind === undefined) throw new Error(`Unsupported DEX kind: ${leg.kind}`);
+
+  if (kind === undefined) {
+    throw new Error(`Unsupported DEX kind: ${leg.kind}`);
+  }
+
   return {
     kind,
     router: leg.router,
@@ -20,49 +29,111 @@ function buildLeg(leg, quotedOut, slippageBps) {
   };
 }
 
-/// Either logs the opportunity (DRY_RUN, the default) or submits the flash-loan transaction
-/// against the deployed FlashArbExecutor contract. Never throws for an execution failure - a
-/// reverted/failed live trade is caught, logged, and the scan loop continues to the next pair.
 async function maybeExecute({ opportunity, provider, config }) {
   const { pair, amountIn, intermediateOut, finalOut, grossProfit } = opportunity;
 
   if (config.dryRun) {
+    const netProfit =
+      opportunity.netProfitUsd == null
+        ? ""
+        : ` (~$${opportunity.netProfitUsd.toFixed(2)} net of gas)`;
+
     console.log(
-      `  [SIMULATED] would flash-borrow ${ethers.formatUnits(amountIn, pair.borrowedToken.decimals)} ` +
-        `${pair.borrowedToken.symbol}, expected profit ` +
-        `${ethers.formatUnits(grossProfit, pair.borrowedToken.decimals)} ${pair.borrowedToken.symbol}` +
-        (opportunity.netProfitUsd !== null ? ` (~$${opportunity.netProfitUsd.toFixed(2)} net of gas)` : "")
+      `  [SIMULATED] would flash-borrow ${ethers.formatUnits(
+        amountIn,
+        pair.borrowedToken.decimals
+      )} ${pair.borrowedToken.symbol}, expected profit ${ethers.formatUnits(
+        grossProfit,
+        pair.borrowedToken.decimals
+      )} ${pair.borrowedToken.symbol}${netProfit}`
     );
-    return { submitted: false };
+
+    return { submitted: false, confirmed: false };
   }
 
   if (!config.privateKey || !config.contractAddress) {
-    console.log("  [SKIPPED] DRY_RUN=false but PRIVATE_KEY or CONTRACT_ADDRESS is not set - not submitting.");
-    return { submitted: false };
+    console.log(
+      "  [SKIPPED] PRIVATE_KEY or CONTRACT_ADDRESS is missing."
+    );
+
+    return { submitted: false, confirmed: false };
   }
 
   const wallet = new ethers.Wallet(config.privateKey, provider);
-  const contract = new ethers.Contract(config.contractAddress, FLASH_ARB_EXECUTOR_ABI, wallet);
+  const contract = new ethers.Contract(
+    config.contractAddress,
+    FLASH_ARB_EXECUTOR_ABI,
+    wallet
+  );
 
   const params = {
     leg1: buildLeg(pair.legOut, intermediateOut, config.slippageBps),
     leg2: buildLeg(pair.legBack, finalOut, config.slippageBps),
-    // Require the on-chain execution to still clear at least half of the off-chain estimate,
-    // so a price move between quoting and mining reverts the whole (borrowed-capital) trade
-    // instead of executing at a worse-than-expected profit.
-    minProfit: (grossProfit * config.minProfitBufferBps) / BPS_DENOMINATOR,
+    minProfit:
+      (grossProfit * config.minProfitBufferBps) / BPS_DENOMINATOR,
     deadline: Math.floor(Date.now() / 1000) + 300,
   };
 
+  // A failure here means no transaction was successfully returned by the signer.
+  let tx;
+
   try {
-    const tx = await contract.startArbitrage(pair.borrowedToken.address, amountIn, params);
-    console.log(`  [SUBMITTED] tx ${tx.hash}`);
-    const receipt = await tx.wait();
-    console.log(`  [CONFIRMED] block ${receipt.blockNumber}, status ${receipt.status === 1 ? "success" : "FAILED"}`);
-    return { submitted: true, txHash: tx.hash, receipt };
+    tx = await contract.startArbitrage(
+      pair.borrowedToken.address,
+      amountIn,
+      params
+    );
   } catch (err) {
-    console.error(`  [FAILED] ${err.shortMessage || err.message}`);
-    return { submitted: true, error: err.shortMessage || err.message };
+    const message = err.shortMessage || err.message;
+
+    console.error(`  [NOT SUBMITTED] ${message}`);
+
+    return {
+      submitted: false,
+      confirmed: false,
+      error: message,
+    };
+  }
+
+  console.log(`  [SUBMITTED] tx ${tx.hash}`);
+
+  // Once a transaction hash exists, it was submitted.
+  // A receipt failure must not be confused with a submission failure.
+  try {
+    const receipt = await tx.wait();
+
+    if (receipt.status !== 1) {
+      console.error(`  [REVERTED] tx ${tx.hash}`);
+
+      return {
+        submitted: true,
+        confirmed: false,
+        reverted: true,
+        txHash: tx.hash,
+        receipt,
+      };
+    }
+
+    console.log(`  [CONFIRMED] block ${receipt.blockNumber}`);
+
+    return {
+      submitted: true,
+      confirmed: true,
+      reverted: false,
+      txHash: tx.hash,
+      receipt,
+    };
+  } catch (err) {
+    const message = err.shortMessage || err.message;
+
+    console.error(`  [UNCONFIRMED] tx ${tx.hash}: ${message}`);
+
+    return {
+      submitted: true,
+      confirmed: false,
+      txHash: tx.hash,
+      error: message,
+    };
   }
 }
 
