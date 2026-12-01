@@ -42,7 +42,7 @@ jobs:
             "pool", "poolAddress"
           ];
 
-          console.log(JSON.stringify(pairs.map(p => ({
+          const safeConfig = pairs.map(p => ({
             label: p.label,
             borrowedToken: pick(p.borrowedToken,
               ["address", "decimals", "symbol", "isWeth"]),
@@ -51,7 +51,13 @@ jobs:
             legOut: pick(p.legOut, fields),
             legBack: pick(p.legBack, fields),
             tradeSizes: p.tradeSizes
-          })), null, 2));
+          }));
+
+          const encoded = Buffer.from(
+            JSON.stringify(safeConfig)
+          ).toString("base64");
+
+          console.log("ROUTE_CONFIG_BASE64=" + encoded);
           NODE
 
       - name: Run scanner
