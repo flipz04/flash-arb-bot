@@ -1,4 +1,3 @@
-
 name: Flash arb scan
 
 on:
@@ -32,6 +31,7 @@ jobs:
       - name: Validate configuration and scan
         env:
           ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+          CONTRACT_ADDRESS: "0x54DF15269dE9a0A6865eA56f557b5653CD6E4E8B"
           DRY_RUN: "true"
           AAVE_FLASH_LOAN_PREMIUM_BPS: "5"
           MIN_PROFIT_USD: "5"
