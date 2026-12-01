@@ -6,7 +6,7 @@ const { quoteLeg } = require("./prices");
 const { maybeExecute } = require("./executor");
 const { ERC20_ABI } = require("./abis");
 
-const EXPECTED_CHAIN_ID = 42161n;
+const EXPECTED_CHAIN_ID = 421614n;
 
 async function requireContractCode(provider, address, label) {
   const code = await provider.getCode(address);
@@ -221,7 +221,7 @@ async function main() {
 
   if (network.chainId !== EXPECTED_CHAIN_ID) {
     throw new Error(
-      `Wrong chain. Expected Arbitrum One (42161), got ${network.chainId}.`
+      `Wrong chain. Expected Arbitrum Sepolia (421614), got ${network.chainId}.`
     );
   }
 
@@ -233,7 +233,7 @@ async function main() {
     throw new Error("Chainlink returned an invalid ETH/USD price.");
   }
 
-  console.log(`Chainlink ETH/USD verified: $${ethUsdPrice.toFixed(2)}`);
+  console.log(`Sepolia Chainlink ETH/USD verified: $${ethUsdPrice.toFixed(2)}`);
 
   for (const pair of config.pairs) {
     await preflightPair(provider, pair);
@@ -245,7 +245,7 @@ async function main() {
   const gasPriceWei = feeData.gasPrice ?? feeData.maxFeePerGas ?? 0n;
 
   if (gasPriceWei <= 0n) {
-    throw new Error("Could not obtain a valid gas price from Arbitrum.");
+    throw new Error("Could not obtain a valid gas price from Arbitrum Sepolia.");
   }
 
   console.log(
