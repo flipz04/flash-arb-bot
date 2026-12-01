@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  check-extra-pairs:
+  discover:
     runs-on: ubuntu-latest
 
     steps:
@@ -21,7 +21,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Check WETH-DAI Uniswap V3 pools
+      - name: Discover candidate Uniswap V3 pairs
         env:
           RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
         run: |
@@ -29,136 +29,151 @@ jobs:
           const { ethers } = require("ethers");
 
           async function main() {
-            if (!process.env.RPC_URL) {
-              throw new Error("Missing ARBITRUM_SEPOLIA_RPC_URL secret.");
-            }
-
             const provider = new ethers.JsonRpcProvider(process.env.RPC_URL);
-
             const network = await provider.getNetwork();
+
             if (network.chainId !== 421614n) {
-              throw new Error("Wrong network. Expected Arbitrum Sepolia.");
+              throw new Error("Wrong network: expected Arbitrum Sepolia.");
             }
 
-            const WETH = "0x1dF462e2712496373A347f8ad10802a5E95f053D";
-            const DAI = "0x59470a5Cd0d97BBf50FC32f476cbbED7c04074A3";
+            const tokens = {
+              WETH: {
+                address: "0x1dF462e2712496373A347f8ad10802a5E95f053D",
+                amount: "0.0001"
+              },
+              USDC: {
+                address: "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d",
+                amount: "1"
+              },
+              LINK: {
+                address: "0xb1D4538B4571d411F07960EF2838Ce337FE1E80E",
+                amount: "1"
+              },
+              USDT: {
+                address: "0x3dd1A7A99CFa2554Da8b3483e6eD739120Fc35cB",
+                amount: "1"
+              }
+            };
 
-            const FACTORY = "0x248AB79Bbb9bC29bB72f7Cd42F17e054Fc40188e";
-            const QUOTER = "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B";
+            const factory = new ethers.Contract(
+              "0x248AB79Bbb9bC29bB72f7Cd42F17e054Fc40188e",
+              ["function getPool(address,address,uint24) view returns (address)"],
+              provider
+            );
 
-            const factory = new ethers.Contract(FACTORY, [
-              "function getPool(address,address,uint24) view returns (address)"
-            ], provider);
-
-            const quoter = new ethers.Contract(QUOTER, [
-              "function quoteExactInputSingle((address tokenIn,address tokenOut,uint256 amountIn,uint24 fee,uint160 sqrtPriceLimitX96)) returns (uint256 amountOut,uint160,uint32,uint256)"
-            ], provider);
+            const quoter = new ethers.Contract(
+              "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B",
+              ["function quoteExactInputSingle((address tokenIn,address tokenOut,uint256 amountIn,uint24 fee,uint160 sqrtPriceLimitX96)) returns (uint256 amountOut,uint160,uint32,uint256)"],
+              provider
+            );
 
             const tokenABI = [
               "function symbol() view returns (string)",
               "function decimals() view returns (uint8)"
             ];
 
-            const weth = new ethers.Contract(WETH, tokenABI, provider);
-            const dai = new ethers.Contract(DAI, tokenABI, provider);
+            for (const [name, token] of Object.entries(tokens)) {
+              token.contract = new ethers.Contract(
+                token.address, tokenABI, provider
+              );
 
-            const [wethSymbol, wethDecimals, daiSymbol, daiDecimals] =
-              await Promise.all([
-                weth.symbol(),
-                weth.decimals(),
-                dai.symbol(),
-                dai.decimals()
-              ]);
+              token.decimals = await token.contract.decimals();
+              token.symbol = await token.contract.symbol();
 
-            console.log("Chain:", network.chainId.toString());
-            console.log(`${wethSymbol}: ${WETH} (${wethDecimals} decimals)`);
-            console.log(`${daiSymbol}: ${DAI} (${daiDecimals} decimals)`);
+              console.log(
+                `TOKEN ${name}: ${token.symbol}, ${token.decimals} decimals`
+              );
+
+              if (await provider.getCode(token.address) === "0x") {
+                throw new Error(`${name} has no contract code.`);
+              }
+            }
+
+            const candidates = [
+              ["WETH", "LINK"],
+              ["USDC", "LINK"],
+              ["WETH", "USDT"],
+              ["USDC", "USDT"]
+            ];
 
             const fees = [100, 500, 3000, 10000];
-            let usablePools = 0;
+            let poolsFound = 0;
+            let quotesSucceeded = 0;
 
-            for (const fee of fees) {
-              console.log(`\n--- Fee tier ${fee} ---`);
+            for (const [nameA, nameB] of candidates) {
+              const a = tokens[nameA];
+              const b = tokens[nameB];
 
-              const poolAddress = await factory.getPool(WETH, DAI, fee);
+              console.log(`\n========== ${nameA}/${nameB} ==========`);
 
-              if (poolAddress === ethers.ZeroAddress) {
-                console.log("No pool found.");
-                continue;
-              }
+              for (const fee of fees) {
+                console.log(`\nFee tier: ${fee}`);
 
-              const code = await provider.getCode(poolAddress);
-              if (code === "0x") {
-                console.log("Pool address has no contract code.");
-                continue;
-              }
+                const poolAddress = await factory.getPool(
+                  a.address, b.address, fee
+                );
 
-              const pool = new ethers.Contract(poolAddress, [
-                "function liquidity() view returns (uint128)",
-                "function slot0() view returns (uint160,int24,uint16,uint16,uint16,uint8,bool)"
-              ], provider);
-
-              const [liquidity, slot0] = await Promise.all([
-                pool.liquidity(),
-                pool.slot0()
-              ]);
-
-              console.log("Pool:", poolAddress);
-              console.log("Liquidity:", liquidity.toString());
-              console.log("Tick:", slot0[1].toString());
-
-              if (liquidity === 0n) {
-                console.log("Pool has zero active liquidity.");
-                continue;
-              }
-
-              usablePools++;
-
-              const tests = [
-                {
-                  name: "WETH -> DAI",
-                  tokenIn: WETH,
-                  tokenOut: DAI,
-                  amountIn: ethers.parseUnits("0.0001", wethDecimals),
-                  outputDecimals: daiDecimals,
-                  outputSymbol: daiSymbol
-                },
-                {
-                  name: "DAI -> WETH",
-                  tokenIn: DAI,
-                  tokenOut: WETH,
-                  amountIn: ethers.parseUnits("10", daiDecimals),
-                  outputDecimals: wethDecimals,
-                  outputSymbol: wethSymbol
+                if (poolAddress === ethers.ZeroAddress) {
+                  console.log("No pool.");
+                  continue;
                 }
-              ];
 
-              for (const test of tests) {
-                try {
-                  const quote = await quoter.quoteExactInputSingle.staticCall({
-                    tokenIn: test.tokenIn,
-                    tokenOut: test.tokenOut,
-                    amountIn: test.amountIn,
-                    fee,
-                    sqrtPriceLimitX96: 0
-                  });
+                const pool = new ethers.Contract(poolAddress, [
+                  "function liquidity() view returns (uint128)",
+                  "function slot0() view returns (uint160,int24,uint16,uint16,uint16,uint8,bool)"
+                ], provider);
 
-                  console.log(
-                    `${test.name}:`,
-                    ethers.formatUnits(quote.amountOut, test.outputDecimals),
-                    test.outputSymbol
-                  );
-                } catch (error) {
-                  console.log(
-                    `${test.name} quote failed:`,
-                    error.shortMessage || error.message
-                  );
+                const [liquidity, slot0] = await Promise.all([
+                  pool.liquidity(),
+                  pool.slot0()
+                ]);
+
+                console.log("Pool:", poolAddress);
+                console.log("Active liquidity:", liquidity.toString());
+                console.log("Current tick:", slot0[1].toString());
+
+                if (liquidity === 0n) {
+                  console.log("No active liquidity; skipping quotes.");
+                  continue;
+                }
+
+                poolsFound++;
+
+                for (const [input, output] of [[a,b],[b,a]]) {
+                  try {
+                    const amountIn = ethers.parseUnits(
+                      input.amount, input.decimals
+                    );
+
+                    const result =
+                      await quoter.quoteExactInputSingle.staticCall({
+                        tokenIn: input.address,
+                        tokenOut: output.address,
+                        amountIn,
+                        fee,
+                        sqrtPriceLimitX96: 0
+                      });
+
+                    console.log(
+                      `${input.symbol} -> ${output.symbol}:`,
+                      ethers.formatUnits(result.amountOut, output.decimals)
+                    );
+
+                    quotesSucceeded++;
+                  } catch (error) {
+                    console.log(
+                      `${input.symbol} -> ${output.symbol} FAILED:`,
+                      error.shortMessage || error.message
+                    );
+                  }
                 }
               }
             }
 
-            console.log("\nUsable pools found:", usablePools);
-            console.log("READ-ONLY CHECK: no transactions submitted.");
+            console.log("\n========== SUMMARY ==========");
+            console.log("Pools with active liquidity:", poolsFound);
+            console.log("Successful directional quotes:", quotesSucceeded);
+            console.log("READ ONLY: no transactions submitted.");
           }
 
           main().catch(error => {
