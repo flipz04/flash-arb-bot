@@ -1,0 +1,185 @@
+
+name: Arbitrum Sepolia Uniswap route check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check Aave tokens against Uniswap V3
+        env:
+          RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+        run: |
+          node <<'NODE'
+          const { ethers } = require("ethers");
+
+          async function main() {
+            const rpc = process.env.RPC_URL;
+            if (!rpc) throw new Error("Missing ARBITRUM_SEPOLIA_RPC_URL secret.");
+
+            const provider = new ethers.JsonRpcProvider(rpc);
+            const network = await provider.getNetwork();
+
+            console.log("Connected chain:", network.chainId.toString());
+            if (network.chainId !== 421614n) {
+              throw new Error("Wrong network. Expected Arbitrum Sepolia (421614).");
+            }
+
+            const AAVE_WETH = "0x1dF462e2712496373A347f8ad10802a5E95f053D";
+            const AAVE_USDC = "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d";
+
+            const FACTORY = "0x248AB79Bbb9bC29bB72f7Cd42F17e054Fc40188e";
+            const QUOTER = "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B";
+            const ROUTER = "0x101F443B4d1b059569D643917553c771E1b9663E";
+
+            async function checkCode(address, label) {
+              const code = await provider.getCode(address);
+              const deployed = code !== "0x";
+              console.log(`${label}:`, deployed ? "deployed" : "NO CODE");
+              return deployed;
+            }
+
+            const factoryOK = await checkCode(FACTORY, "Uniswap V3 factory");
+            const quoterOK = await checkCode(QUOTER, "Uniswap V3 Quoter V2");
+            const routerOK = await checkCode(ROUTER, "Uniswap SwapRouter02");
+            const wethOK = await checkCode(AAVE_WETH, "Aave WETH");
+            const usdcOK = await checkCode(AAVE_USDC, "Aave USDC");
+
+            if (!factoryOK || !quoterOK || !routerOK || !wethOK || !usdcOK) {
+              throw new Error("One or more required contracts are missing.");
+            }
+
+            const factory = new ethers.Contract(FACTORY, [
+              "function getPool(address,address,uint24) view returns (address)"
+            ], provider);
+
+            const quoter = new ethers.Contract(QUOTER, [
+              "function quoteExactInputSingle((address tokenIn,address tokenOut,uint256 amountIn,uint24 fee,uint160 sqrtPriceLimitX96)) returns (uint256 amountOut,uint160,uint32,uint256)"
+            ], provider);
+
+            const tokenABI = [
+              "function symbol() view returns (string)",
+              "function decimals() view returns (uint8)"
+            ];
+
+            const weth = new ethers.Contract(AAVE_WETH, tokenABI, provider);
+            const usdc = new ethers.Contract(AAVE_USDC, tokenABI, provider);
+
+            const [wethSymbol, wethDecimals, usdcSymbol, usdcDecimals] =
+              await Promise.all([
+                weth.symbol(), weth.decimals(),
+                usdc.symbol(), usdc.decimals()
+              ]);
+
+            console.log("\nExact token pair:");
+            console.log(`${wethSymbol}: ${AAVE_WETH} (${wethDecimals} decimals)`);
+            console.log(`${usdcSymbol}: ${AAVE_USDC} (${usdcDecimals} decimals)`);
+
+            const fees = [100, 500, 3000, 10000];
+            const pools = [];
+
+            for (const fee of fees) {
+              console.log(`\nChecking fee tier ${fee}...`);
+
+              const poolAddress = await factory.getPool(AAVE_WETH, AAVE_USDC, fee);
+
+              if (poolAddress === ethers.ZeroAddress) {
+                console.log("No pool at this fee tier.");
+                continue;
+              }
+
+              const code = await provider.getCode(poolAddress);
+              if (code === "0x") {
+                console.log("Factory returned an address with no code:", poolAddress);
+                continue;
+              }
+
+              const pool = new ethers.Contract(poolAddress, [
+                "function liquidity() view returns (uint128)",
+                "function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16 observationIndex,uint16 observationCardinality,uint16 observationCardinalityNext,uint8 feeProtocol,bool unlocked)"
+              ], provider);
+
+              const [liquidity, slot0] = await Promise.all([
+                pool.liquidity(),
+                pool.slot0()
+              ]);
+
+              console.log("Pool:", poolAddress);
+              console.log("Liquidity:", liquidity.toString());
+              console.log("Current tick:", slot0.tick.toString());
+
+              pools.push({ fee, poolAddress, liquidity });
+
+              const tests = [
+                {
+                  label: "WETH -> USDC",
+                  tokenIn: AAVE_WETH,
+                  tokenOut: AAVE_USDC,
+                  amountIn: ethers.parseUnits("0.0001", wethDecimals),
+                  outputDecimals: usdcDecimals,
+                  outputSymbol: usdcSymbol
+                },
+                {
+                  label: "USDC -> WETH",
+                  tokenIn: AAVE_USDC,
+                  tokenOut: AAVE_WETH,
+                  amountIn: ethers.parseUnits("100", usdcDecimals),
+                  outputDecimals: wethDecimals,
+                  outputSymbol: wethSymbol
+                }
+              ];
+
+              for (const test of tests) {
+                try {
+                  const result = await quoter.quoteExactInputSingle.staticCall({
+                    tokenIn: test.tokenIn,
+                    tokenOut: test.tokenOut,
+                    amountIn: test.amountIn,
+                    fee,
+                    sqrtPriceLimitX96: 0
+                  });
+
+                  console.log(
+                    `${test.label} quote:`,
+                    ethers.formatUnits(result.amountOut, test.outputDecimals),
+                    test.outputSymbol
+                  );
+                } catch (error) {
+                  console.log(`${test.label} quote FAILED:`, error.shortMessage || error.message);
+                }
+              }
+            }
+
+            console.log("\n========== RESULT ==========");
+
+            if (pools.length === 0) {
+              console.log("NO UNISWAP V3 POOLS FOUND for the exact Aave WETH/USDC pair.");
+              console.log("A direct Aave-to-Uniswap route is not currently available.");
+            } else {
+              console.log("Pools found:", pools.length);
+              console.log("Pool liquidity and quote results are listed above.");
+              console.log("A successful quote is not proof of profitable arbitrage.");
+            }
+
+            console.log("\nREAD-ONLY CHECK COMPLETE. No transactions submitted.");
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exit(1);
+          });
+          NODE
