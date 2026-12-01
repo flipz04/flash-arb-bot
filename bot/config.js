@@ -126,36 +126,6 @@ function loadPairs() {
   return parsed;
 }
 
-function loadEthUsdRoute() {
-  const raw = process.env.ETH_USD_ROUTE_JSON;
-  if (!raw) return null;
-
-  let route;
-  try {
-    route = JSON.parse(raw);
-  } catch (err) {
-    throw new Error(`ETH_USD_ROUTE_JSON is invalid: ${err.message}`);
-  }
-
-  if (!["V2", "V3", "ALGEBRA"].includes(route.kind)) {
-    throw new Error("ETH_USD_ROUTE_JSON has an unsupported kind.");
-  }
-
-  validAddress(route.router, "ETH_USD_ROUTE_JSON.router");
-  validAddress(route.weth, "ETH_USD_ROUTE_JSON.weth");
-  validAddress(route.usdc, "ETH_USD_ROUTE_JSON.usdc");
-
-  if (route.kind !== "V2") {
-    validAddress(route.quoter, "ETH_USD_ROUTE_JSON.quoter");
-  }
-
-  if (!Number.isInteger(route.usdcDecimals) || route.usdcDecimals < 0 || route.usdcDecimals > 36) {
-    throw new Error("ETH_USD_ROUTE_JSON.usdcDecimals is invalid.");
-  }
-
-  return route;
-}
-
 const minProfitBufferBps = BigInt(optionalNumber("MIN_PROFIT_BUFFER_BPS", 5000));
 const slippageBps = BigInt(optionalNumber("SLIPPAGE_BPS", 50));
 
@@ -186,7 +156,6 @@ const config = {
   gasLimitEstimate: BigInt(optionalNumber("GAS_LIMIT_ESTIMATE", 700000)),
   gasPriceBufferPct: optionalNumber("GAS_PRICE_BUFFER_PCT", 20),
 
-  ethUsdRoute: loadEthUsdRoute(),
   pairs: loadPairs(),
 };
 
