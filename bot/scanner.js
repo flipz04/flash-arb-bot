@@ -1,9 +1,19 @@
+
 const { ethers } = require("ethers");
 const { quoteLeg } = require("./prices");
 const { FLASH_ARB_EXECUTOR_ABI } = require("./abis");
 
 const BPS_DENOMINATOR = 10000n;
+const HALF_BPS_DENOMINATOR = 5000n;
 const DEFAULT_V3_FEE_TIERS = [100, 500, 3000, 10000];
+
+// Verified Aave V3 Pool on Arbitrum Sepolia.
+const AAVE_POOL_ADDRESS =
+  "0xBfC91D59fdAA134A4ED45f7B584cAf96D7792Eff";
+
+const AAVE_POOL_ABI = [
+  "function FLASHLOAN_PREMIUM_TOTAL() view returns (uint128)",
+];
 
 // Chainlink ETH/USD on Arbitrum Sepolia.
 const ETH_USD_FEED = "0xd30e2101a97dcbAeBCBC04F14C3f624E67A35165";
@@ -25,6 +35,26 @@ const EXECUTOR_OWNER_ABI = [
 ];
 
 const executorInterface = new ethers.Interface(FLASH_ARB_EXECUTOR_ABI);
+
+async function getAaveFlashLoanPremiumBps(provider, blockTag) {
+  const pool = new ethers.Contract(
+    AAVE_POOL_ADDRESS,
+    AAVE_POOL_ABI,
+    provider
+  );
+
+  const premiumBps = await pool.FLASHLOAN_PREMIUM_TOTAL({
+    blockTag,
+  });
+
+  if (premiumBps < 0n || premiumBps > BPS_DENOMINATOR) {
+    throw new Error(
+      `Aave returned an invalid flash-loan premium: ${premiumBps} bps.`
+    );
+  }
+
+  return premiumBps;
+}
 
 async function getEthUsdPrice(provider) {
   const feed = new ethers.Contract(
@@ -138,8 +168,6 @@ async function estimateGasCostUsd({
   ethUsdPrice,
   blockTag,
 }) {
-  // Losing and break-even trades do not need gas estimation.
-  // This also prevents negative BigInts entering uint256 calldata.
   if (grossProfit <= 0n) return null;
 
   if (ethUsdPrice === null || ethUsdPrice <= 0) return null;
@@ -159,8 +187,6 @@ async function estimateGasCostUsd({
     config,
   });
 
-  // Read the actual owner from the deployed executor.
-  // startArbitrage() is protected by onlyOwner.
   const executor = new ethers.Contract(
     config.contractAddress,
     EXECUTOR_OWNER_ABI,
@@ -179,7 +205,6 @@ async function estimateGasCostUsd({
     provider
   );
 
-  // Simulate the transaction as the actual executor owner.
   const components =
     await nodeInterface.gasEstimateComponents.staticCall(
       config.contractAddress,
@@ -202,8 +227,6 @@ async function estimateGasCostUsd({
     throw new Error("Arbitrum returned an invalid base fee.");
   }
 
-  // Arbitrum's gasEstimate includes the L1 posting-cost buffer.
-  // Multiply by the returned L2 base fee to estimate total ETH cost.
   const bufferedBaseFee =
     (baseFee * BigInt(100 + config.gasPriceBufferPct)) / 100n;
 
@@ -236,6 +259,7 @@ async function scanTradeSize({
   config,
   ethUsdPrice,
   quoteBlockNumber,
+  flashLoanPremiumBps,
 }) {
   const amountIn = ethers.parseUnits(
     tradeSizeHuman,
@@ -258,9 +282,13 @@ async function scanTradeSize({
     quoteBlockNumber
   );
 
+  // Match Aave's PercentageMath.percentMul rounding:
+  // round half up rather than always rounding down.
   const premium =
-    (amountIn * config.aaveFlashLoanPremiumBps) /
-    BPS_DENOMINATOR;
+    (
+      amountIn * flashLoanPremiumBps +
+      HALF_BPS_DENOMINATOR
+    ) / BPS_DENOMINATOR;
 
   const owed = amountIn + premium;
   const grossProfit = finalOut - owed;
@@ -292,6 +320,7 @@ async function scanTradeSize({
     pair,
     tradeSizeHuman,
     quoteBlockNumber,
+    flashLoanPremiumBps,
     legOutFee: pair.legOut.kind === "V3" ? pair.legOut.v3Fee : null,
     legBackFee: pair.legBack.kind === "V3" ? pair.legBack.v3Fee : null,
     amountIn,
@@ -317,6 +346,19 @@ async function scanPair({
   ethUsdPrice,
 }) {
   const quoteBlockNumber = await provider.getBlockNumber();
+
+  // Read Aave's live premium at the exact block used for both quotes.
+  // If this read fails, fail closed instead of using a stale configured value.
+  const flashLoanPremiumBps = await getAaveFlashLoanPremiumBps(
+    provider,
+    quoteBlockNumber
+  );
+
+  console.log(
+    `Aave flash-loan premium at block ${quoteBlockNumber}: ` +
+    `${flashLoanPremiumBps} bps`
+  );
+
   const results = [];
 
   const legOutFees = getFeeTiers(pair.legOut);
@@ -340,6 +382,7 @@ async function scanPair({
               config,
               ethUsdPrice,
               quoteBlockNumber,
+              flashLoanPremiumBps,
             })
           );
         } catch (err) {
@@ -347,6 +390,7 @@ async function scanPair({
             pair: candidatePair,
             tradeSizeHuman,
             quoteBlockNumber,
+            flashLoanPremiumBps,
             legOutFee: outFee,
             legBackFee: backFee,
             error: err.shortMessage || err.message,
@@ -371,6 +415,7 @@ async function scanPair({
 
 module.exports = {
   getEthUsdPrice,
+  getAaveFlashLoanPremiumBps,
   scanTradeSize,
   scanPair,
 };
