@@ -1,3 +1,4 @@
+
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
@@ -9,7 +10,6 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 /// @notice Uniswap SwapRouter02 interface.
-/// Its ExactInputSingleParams does NOT contain a deadline field.
 interface ISwapRouter02Like {
     struct ExactInputSingleParams {
         address tokenIn;
@@ -19,6 +19,24 @@ interface ISwapRouter02Like {
         uint256 amountIn;
         uint256 amountOutMinimum;
         uint160 sqrtPriceLimitX96;
+    }
+
+    function exactInputSingle(ExactInputSingleParams calldata params)
+        external
+        payable
+        returns (uint256 amountOut);
+}
+
+/// @notice Camelot V3 Algebra router interface.
+interface IAlgebraSwapRouterLike {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        address recipient;
+        uint256 deadline;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 limitSqrtPrice;
     }
 
     function exactInputSingle(ExactInputSingleParams calldata params)
@@ -47,7 +65,8 @@ contract FlashArbExecutor is
 
     enum DexKind {
         V2,
-        V3
+        V3,
+        ALGEBRA
     }
 
     struct Leg {
@@ -179,18 +198,37 @@ contract FlashArbExecutor is
             return amounts[amounts.length - 1];
         }
 
-        ISwapRouter02Like.ExactInputSingleParams memory p =
-            ISwapRouter02Like.ExactInputSingleParams({
-                tokenIn: tokenIn,
-                tokenOut: leg.tokenOut,
-                fee: leg.v3Fee,
-                recipient: address(this),
-                amountIn: amountIn,
-                amountOutMinimum: leg.minAmountOut,
-                sqrtPriceLimitX96: 0
-            });
+        if (leg.kind == DexKind.V3) {
+            ISwapRouter02Like.ExactInputSingleParams memory p =
+                ISwapRouter02Like.ExactInputSingleParams({
+                    tokenIn: tokenIn,
+                    tokenOut: leg.tokenOut,
+                    fee: leg.v3Fee,
+                    recipient: address(this),
+                    amountIn: amountIn,
+                    amountOutMinimum: leg.minAmountOut,
+                    sqrtPriceLimitX96: 0
+                });
 
-        return ISwapRouter02Like(leg.router).exactInputSingle(p);
+            return ISwapRouter02Like(leg.router).exactInputSingle(p);
+        }
+
+        if (leg.kind == DexKind.ALGEBRA) {
+            IAlgebraSwapRouterLike.ExactInputSingleParams memory p =
+                IAlgebraSwapRouterLike.ExactInputSingleParams({
+                    tokenIn: tokenIn,
+                    tokenOut: leg.tokenOut,
+                    recipient: address(this),
+                    deadline: block.timestamp,
+                    amountIn: amountIn,
+                    amountOutMinimum: leg.minAmountOut,
+                    limitSqrtPrice: 0
+                });
+
+            return IAlgebraSwapRouterLike(leg.router).exactInputSingle(p);
+        }
+
+        revert("UNSUPPORTED_DEX_KIND");
     }
 
     function sweepToken(
