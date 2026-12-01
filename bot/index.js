@@ -1,33 +1,49 @@
+
 const { ethers } = require("ethers");
 const config = require("./config");
 const { getEthUsdPrice, scanPair } = require("./scanner");
 const { maybeExecute } = require("./executor");
 
 async function main() {
-  console.log(`flash-arb-bot scan starting - DRY_RUN=${config.dryRun} - ${new Date().toISOString()}`);
+  console.log(
+    `flash-arb-bot scan starting - DRY_RUN=${config.dryRun} - ${new Date().toISOString()}`
+  );
 
   if (config.dryRun) {
-    console.log("Running in SIMULATION mode: opportunities are logged, no transaction is sent.");
+    console.log("SIMULATION MODE: no transactions will be submitted.");
   }
 
   const provider = new ethers.JsonRpcProvider(config.rpcUrl);
+  const network = await provider.getNetwork();
 
-  const [feeData, ethUsdPrice] = await Promise.all([
-    provider.getFeeData(),
-    getEthUsdPrice(provider, config.ethUsdRoute),
-  ]);
+  console.log(`Connected chain ID: ${network.chainId}`);
 
+  if (network.chainId !== 42161n) {
+    throw new Error(`Wrong chain. Expected Arbitrum One (42161), got ${network.chainId}.`);
+  }
+
+  const feeData = await provider.getFeeData();
   const gasPriceWei = feeData.gasPrice ?? feeData.maxFeePerGas ?? 0n;
 
-  if (ethUsdPrice !== null) {
-    console.log(`Reference price: 1 WETH ~= $${ethUsdPrice.toFixed(2)} (from ETH_USD_ROUTE_JSON)`);
-  } else {
-    console.log("No ETH_USD_ROUTE_JSON configured - USD filtering is disabled, using raw on-chain profit only.");
+  let ethUsdPrice = null;
+
+  try {
+    ethUsdPrice = await getEthUsdPrice(provider, config.ethUsdRoute);
+  } catch (err) {
+    console.error("ETH/USD quote failed:", err.shortMessage || err.message);
   }
+
+  if (ethUsdPrice !== null) {
+    console.log(`Reference price: 1 WETH ~= $${ethUsdPrice.toFixed(2)}`);
+  } else {
+    console.log("ETH/USD unavailable. Gross quotes will be logged, but no opportunity will be submitted.");
+  }
+
+  console.log(`Gas price: ${ethers.formatUnits(gasPriceWei, "gwei")} gwei`);
 
   let scanned = 0;
   let opportunities = 0;
-  let executed = 0;
+  let submitted = 0;
 
   for (const pair of config.pairs) {
     console.log(`\nScanning ${pair.label} ...`);
@@ -43,40 +59,48 @@ async function main() {
     for (const result of results) {
       scanned += 1;
 
-      const feeLabel = result.feeTier !== null && result.feeTier !== undefined
-        ? ` [V3 fee ${result.feeTier}]`
-        : "";
+      const feeLabel =
+        ` [out ${result.legOutFee ?? "-"} / back ${result.legBackFee ?? "-"}]`;
 
       if (result.error) {
-        console.log(`  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: ERROR - ${result.error}`);
+        console.log(
+          `  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: ERROR - ${result.error}`
+        );
         continue;
       }
 
-      const profitStr = ethers.formatUnits(
+      const gross = ethers.formatUnits(
         result.grossProfit,
         pair.borrowedToken.decimals
       );
 
-      const usdStr = result.netProfitUsd !== null
-        ? ` (~$${result.netProfitUsd.toFixed(2)} net)`
-        : "";
+      const net = result.netProfitUsd === null
+        ? "USD net unavailable"
+        : `net $${result.netProfitUsd.toFixed(4)}`;
 
       console.log(
-        `  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: gross profit ${profitStr} ` +
-        `${pair.borrowedToken.symbol}${usdStr}${result.isOpportunity ? " -> OPPORTUNITY" : ""}`
+        `  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: ` +
+        `gross ${gross} ${pair.borrowedToken.symbol}; ${net}` +
+        (result.isOpportunity ? " -> OPPORTUNITY" : "")
       );
 
       if (result.isOpportunity) {
         opportunities += 1;
-        const outcome = await maybeExecute({ opportunity: result, provider, config });
-        if (outcome.submitted) executed += 1;
+
+        const outcome = await maybeExecute({
+          opportunity: result,
+          provider,
+          config,
+        });
+
+        if (outcome.submitted) submitted += 1;
       }
     }
   }
 
   console.log(
-    `\nDone: ${scanned} quotes checked, ${opportunities} opportunit${opportunities === 1 ? "y" : "ies"} found, ` +
-    `${executed} transaction attempt(s).`
+    `\nDone: ${scanned} quote attempts, ${opportunities} opportunities, ` +
+    `${submitted} transaction submissions.`
   );
 }
 
