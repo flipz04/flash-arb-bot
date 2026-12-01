@@ -1,0 +1,293 @@
+
+name: Arbitrum Sepolia Live Reserve Discovery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Discover Aave reserves and Uniswap markets
+        env:
+          RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+        run: |
+          node <<'NODE'
+          const { ethers } = require("ethers");
+
+          const AAVE_POOL =
+            "0xBfC91D59fdAA134A4ED45f7B584cAf96D7792Eff";
+
+          const EXISTING_AAVE_WETH =
+            "0x1dF462e2712496373A347f8ad10802a5E95f053D";
+
+          const CANONICAL_WETH =
+            "0x980B62Da83eFf3D4576C647993b0c1D7faf17c73";
+
+          const FACTORY =
+            "0x248AB79Bbb9bC29bB72f7Cd42F17e054Fc40188e";
+
+          const QUOTER =
+            "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B";
+
+          const FEES = [100, 500, 3000, 10000];
+
+          const TOKEN_ABI = [
+            "function symbol() view returns (string)",
+            "function decimals() view returns (uint8)"
+          ];
+
+          async function main() {
+            const provider = new ethers.JsonRpcProvider(
+              process.env.RPC_URL
+            );
+
+            const network = await provider.getNetwork();
+
+            if (network.chainId !== 421614n) {
+              throw new Error("Wrong chain. Expected Arbitrum Sepolia.");
+            }
+
+            const pool = new ethers.Contract(AAVE_POOL, [
+              "function getReservesList() view returns (address[])",
+              "function getConfiguration(address) view returns (uint256)"
+            ], provider);
+
+            const factory = new ethers.Contract(FACTORY, [
+              "function getPool(address,address,uint24) view returns (address)"
+            ], provider);
+
+            const quoter = new ethers.Contract(QUOTER, [
+              "function quoteExactInputSingle((address tokenIn,address tokenOut,uint256 amountIn,uint24 fee,uint160 sqrtPriceLimitX96)) returns (uint256 amountOut,uint160,uint32,uint256)"
+            ], provider);
+
+            async function tokenInfo(address) {
+              if (await provider.getCode(address) === "0x") {
+                throw new Error(`No contract code at ${address}`);
+              }
+
+              const token = new ethers.Contract(
+                address, TOKEN_ABI, provider
+              );
+
+              const [symbol, decimals] = await Promise.all([
+                token.symbol(),
+                token.decimals()
+              ]);
+
+              return { address, symbol, decimals };
+            }
+
+            const reserves = await pool.getReservesList();
+
+            console.log("CHAIN:", network.chainId.toString());
+            console.log("AAVE RESERVES:", reserves.length);
+
+            const reserveInfo = [];
+
+            for (const address of reserves) {
+              try {
+                const [info, rawConfig] = await Promise.all([
+                  tokenInfo(address),
+                  pool.getConfiguration(address)
+                ]);
+
+                const config = BigInt(rawConfig);
+                const active = ((config >> 56n) & 1n) === 1n;
+                const paused = ((config >> 60n) & 1n) === 1n;
+                const flashloanEnabled =
+                  ((config >> 63n) & 1n) === 1n;
+
+                const item = {
+                  ...info,
+                  active,
+                  paused,
+                  flashloanEnabled
+                };
+
+                reserveInfo.push(item);
+
+                console.log(
+                  `RESERVE ${info.symbol}: ${address} | ` +
+                  `${info.decimals} decimals | ` +
+                  `active=${active} paused=${paused} ` +
+                  `flashloan=${flashloanEnabled}`
+                );
+              } catch (error) {
+                console.log(
+                  `RESERVE CHECK FAILED ${address}:`,
+                  error.shortMessage || error.message
+                );
+              }
+            }
+
+            const borrowed = reserveInfo.find(
+              token =>
+                token.address.toLowerCase() ===
+                EXISTING_AAVE_WETH.toLowerCase()
+            );
+
+            if (!borrowed) {
+              throw new Error(
+                "The bot's existing WETH is not in Aave's reserve list."
+              );
+            }
+
+            if (
+              !borrowed.active ||
+              borrowed.paused ||
+              !borrowed.flashloanEnabled
+            ) {
+              throw new Error(
+                "The bot's existing WETH is not currently flashloan-ready."
+              );
+            }
+
+            console.log(
+              "\nBORROW TOKEN VERIFIED:",
+              borrowed.symbol,
+              borrowed.address
+            );
+
+            const candidates = reserveInfo.filter(
+              token =>
+                token.address.toLowerCase() !==
+                borrowed.address.toLowerCase()
+            );
+
+            const canonical = await tokenInfo(CANONICAL_WETH);
+
+            if (
+              !candidates.some(
+                token =>
+                  token.address.toLowerCase() ===
+                  canonical.address.toLowerCase()
+              )
+            ) {
+              candidates.push(canonical);
+            }
+
+            console.log(
+              "\nINTERMEDIATE TOKEN CANDIDATES:",
+              candidates.length
+            );
+
+            let poolsFound = 0;
+            let quotesSucceeded = 0;
+
+            for (const candidate of candidates) {
+              console.log(
+                `\n========== ${borrowed.symbol}/${candidate.symbol} ==========`
+              );
+
+              for (const fee of FEES) {
+                const address = await factory.getPool(
+                  borrowed.address,
+                  candidate.address,
+                  fee
+                );
+
+                if (address === ethers.ZeroAddress) {
+                  continue;
+                }
+
+                const market = new ethers.Contract(address, [
+                  "function liquidity() view returns (uint128)",
+                  "function slot0() view returns (uint160,int24,uint16,uint16,uint16,uint8,bool)"
+                ], provider);
+
+                const [liquidity, slot0] = await Promise.all([
+                  market.liquidity(),
+                  market.slot0()
+                ]);
+
+                console.log(
+                  `POOL fee=${fee} address=${address} ` +
+                  `liquidity=${liquidity} tick=${slot0[1]}`
+                );
+
+                if (liquidity === 0n) {
+                  console.log("No active liquidity.");
+                  continue;
+                }
+
+                poolsFound++;
+
+                const directions = [
+                  {
+                    input: borrowed,
+                    output: candidate,
+                    amount: "0.0001"
+                  },
+                  {
+                    input: candidate,
+                    output: borrowed,
+                    amount:
+                      candidate.decimals >= 18 ? "0.001" :
+                      candidate.decimals >= 8 ? "0.01" : "1"
+                  }
+                ];
+
+                for (const direction of directions) {
+                  try {
+                    const amountIn = ethers.parseUnits(
+                      direction.amount,
+                      direction.input.decimals
+                    );
+
+                    const result =
+                      await quoter.quoteExactInputSingle.staticCall({
+                        tokenIn: direction.input.address,
+                        tokenOut: direction.output.address,
+                        amountIn,
+                        fee,
+                        sqrtPriceLimitX96: 0
+                      });
+
+                    console.log(
+                      `QUOTE ${direction.input.symbol} -> ` +
+                      `${direction.output.symbol}: ` +
+                      ethers.formatUnits(
+                        result.amountOut,
+                        direction.output.decimals
+                      )
+                    );
+
+                    quotesSucceeded++;
+                  } catch (error) {
+                    console.log(
+                      `QUOTE FAILED ${direction.input.symbol} -> ` +
+                      `${direction.output.symbol}:`,
+                      error.shortMessage || error.message
+                    );
+                  }
+                }
+              }
+            }
+
+            console.log("\n========== SUMMARY ==========");
+            console.log("Aave reserves:", reserves.length);
+            console.log("Intermediate candidates:", candidates.length);
+            console.log("Pools with active liquidity:", poolsFound);
+            console.log("Successful directional quotes:", quotesSucceeded);
+            console.log("READ ONLY: no transactions submitted.");
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exit(1);
+          });
+          NODE
