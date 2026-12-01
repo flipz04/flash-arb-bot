@@ -48,28 +48,23 @@ function loadEthUsdRoute() {
 const dryRun = optionalString("DRY_RUN", "true").toLowerCase() !== "false";
 
 const config = {
-  rpcUrl: required("ARBITRUM_RPC_URL"),
+  rpcUrl: required("ARBITRUM_SEPOLIA_RPC_URL"),
   dryRun,
-  // Only needed when DRY_RUN=false - this wallet needs a small ETH/ARB balance to pay gas.
+
+  // Only needed when DRY_RUN=false - this wallet needs a small test ETH balance to pay gas.
   // It is NOT the flash loan capital: the flash loan itself always borrows with zero collateral.
   privateKey: process.env.PRIVATE_KEY,
   contractAddress: process.env.CONTRACT_ADDRESS,
 
-  aaveFlashLoanPremiumBps: BigInt(optionalNumber("AAVE_FLASH_LOAN_PREMIUM_BPS", 5)), // 0.05% Aave V3 default
-
+  aaveFlashLoanPremiumBps: BigInt(optionalNumber("AAVE_FLASH_LOAN_PREMIUM_BPS", 5)),
   minProfitUsd: optionalNumber("MIN_PROFIT_USD", 5),
-  minProfitBufferBps: BigInt(optionalNumber("MIN_PROFIT_BUFFER_BPS", 5000)), // require on-chain minProfit >= 50% of the off-chain estimate, to absorb slippage/front-running between quote and execution
-  slippageBps: BigInt(optionalNumber("SLIPPAGE_BPS", 50)), // 0.5% per-leg slippage tolerance for minAmountOut
+  minProfitBufferBps: BigInt(optionalNumber("MIN_PROFIT_BUFFER_BPS", 5000)),
+  slippageBps: BigInt(optionalNumber("SLIPPAGE_BPS", 50)),
 
   gasLimitEstimate: BigInt(optionalNumber("GAS_LIMIT_ESTIMATE", 700000)),
   gasPriceBufferPct: optionalNumber("GAS_PRICE_BUFFER_PCT", 20),
 
-  // Optional: lets the bot price gas in USD by quoting 1 WETH -> a stablecoin on a live DEX pool.
-  // Required only for pairs whose borrowed token is WETH or a stablecoin (see README). Leave unset
-  // to skip USD filtering entirely and rely solely on the contract's on-chain minProfit guard.
   ethUsdRoute: loadEthUsdRoute(),
-
-  // Array of pair configs to scan - tokens, routers, trade sizes. See .env.example for the shape.
   pairs: loadPairs(),
 };
 
