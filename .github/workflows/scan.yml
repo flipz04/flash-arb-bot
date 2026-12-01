@@ -25,7 +25,7 @@ jobs:
 
       - name: Diagnose Uniswap V3 pools
         env:
-          ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+          ARBITRUM_SEPOLIA_RPC_URL: https://arb1.arbitrum.io/rpc
           PAIRS_CONFIG_JSON: ${{ secrets.PAIRS_CONFIG_JSON }}
         run: |
           node <<'NODE'
@@ -39,14 +39,14 @@ jobs:
             const network = await provider.getNetwork();
             console.log("Chain ID:", network.chainId.toString());
 
-            if (network.chainId !== 421614n) {
-              throw new Error("Wrong network. Expected Arbitrum Sepolia.");
+            if (network.chainId !== 42161n) {
+              throw new Error("Wrong network. Expected Arbitrum One.");
             }
 
             const pairs = JSON.parse(process.env.PAIRS_CONFIG_JSON);
 
             const factoryAddress =
-              "0x248AB79Bbb9bC29bB72f7Cd42F17e054Fc40188e";
+              "0x1F98431c8aD98523631AE4a59f267346ea31F984";
 
             const factory = new ethers.Contract(
               factoryAddress,
@@ -126,7 +126,7 @@ jobs:
 
       - name: Run scanner
         env:
-          ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+          ARBITRUM_SEPOLIA_RPC_URL: https://arb1.arbitrum.io/rpc
           DRY_RUN: "true"
           PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
           CONTRACT_ADDRESS: ${{ secrets.CONTRACT_ADDRESS }}
