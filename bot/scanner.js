@@ -1,36 +1,40 @@
 
 const { ethers } = require("ethers");
-const { quoteLeg, quoteV2, quoteV3 } = require("./prices");
+const { quoteLeg } = require("./prices");
 
 const BPS_DENOMINATOR = 10000n;
-const V3_FEE_TIERS = [100, 500, 3000, 10000];
+const DEFAULT_V3_FEE_TIERS = [100, 500, 3000, 10000];
 
 async function getEthUsdPrice(provider, ethUsdRoute) {
   if (!ethUsdRoute) return null;
 
   const oneEth = ethers.parseUnits("1", 18);
 
-  const out =
-    ethUsdRoute.kind === "V2"
-      ? await quoteV2(
-          provider,
-          ethUsdRoute.router,
-          ethUsdRoute.weth,
-          ethUsdRoute.usdc,
-          oneEth
-        )
-      : await quoteV3(
-          provider,
-          ethUsdRoute.quoter,
-          ethUsdRoute.weth,
-          ethUsdRoute.usdc,
-          ethUsdRoute.fee,
-          oneEth
-        );
-
-  return Number(
-    ethers.formatUnits(out, ethUsdRoute.usdcDecimals)
+  const out = await quoteLeg(
+    provider,
+    {
+      ...ethUsdRoute,
+      tokenOut: ethUsdRoute.usdc,
+    },
+    ethUsdRoute.weth,
+    oneEth
   );
+
+  return Number(ethers.formatUnits(out, ethUsdRoute.usdcDecimals));
+}
+
+function getFeeTiers(leg) {
+  if (leg.kind !== "V3") return [null];
+
+  const configured = leg.v3FeeTiers ||
+    (leg.v3Fee !== undefined ? [leg.v3Fee] : DEFAULT_V3_FEE_TIERS);
+
+  return [...new Set(configured)];
+}
+
+function withFee(leg, fee) {
+  if (leg.kind !== "V3") return leg;
+  return { ...leg, v3Fee: fee };
 }
 
 function estimateGasCostUsd({
@@ -39,35 +43,25 @@ function estimateGasCostUsd({
   gasPriceBufferPct,
   ethUsdPrice,
 }) {
-  if (ethUsdPrice === null) return null;
+  if (ethUsdPrice === null || gasPriceWei <= 0n) return null;
 
   const bufferedGasPrice =
     (gasPriceWei * BigInt(100 + gasPriceBufferPct)) / 100n;
 
   const gasCostWei = bufferedGasPrice * gasLimit;
 
-  return (
-    Number(ethers.formatUnits(gasCostWei, 18)) *
-    ethUsdPrice
-  );
+  return Number(ethers.formatUnits(gasCostWei, 18)) * ethUsdPrice;
 }
 
-function profitInUsd(
-  profitTokenUnits,
-  borrowedToken,
-  ethUsdPrice
-) {
-  const asFloat = Number(
-    ethers.formatUnits(
-      profitTokenUnits,
-      borrowedToken.decimals
-    )
+function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
+  const amount = Number(
+    ethers.formatUnits(profitTokenUnits, borrowedToken.decimals)
   );
 
-  if (borrowedToken.isStable) return asFloat;
+  if (borrowedToken.isStable) return amount;
 
   if (borrowedToken.isWeth && ethUsdPrice !== null) {
-    return asFloat * ethUsdPrice;
+    return amount * ethUsdPrice;
   }
 
   return null;
@@ -101,8 +95,7 @@ async function scanTradeSize({
   );
 
   const premium =
-    (amountIn * config.aaveFlashLoanPremiumBps) /
-    BPS_DENOMINATOR;
+    (amountIn * config.aaveFlashLoanPremiumBps) / BPS_DENOMINATOR;
 
   const owed = amountIn + premium;
   const grossProfit = finalOut - owed;
@@ -125,18 +118,11 @@ async function scanTradeSize({
       ? grossProfitUsd - gasCostUsd
       : null;
 
-  const meetsUsdThreshold =
-    netProfitUsd !== null
-      ? netProfitUsd >= config.minProfitUsd
-      : grossProfit > 0n;
-
   return {
     pair,
     tradeSizeHuman,
-    feeTier:
-      pair.legBack.kind === "V3"
-        ? pair.legBack.v3Fee
-        : null,
+    legOutFee: pair.legOut.kind === "V3" ? pair.legOut.v3Fee : null,
+    legBackFee: pair.legBack.kind === "V3" ? pair.legBack.v3Fee : null,
     amountIn,
     intermediateOut,
     finalOut,
@@ -146,8 +132,12 @@ async function scanTradeSize({
     grossProfitUsd,
     gasCostUsd,
     netProfitUsd,
+
+    // Fail closed: no USD gas estimate means no opportunity classification.
     isOpportunity:
-      grossProfit > 0n && meetsUsdThreshold,
+      grossProfit > 0n &&
+      netProfitUsd !== null &&
+      netProfitUsd >= config.minProfitUsd,
   };
 }
 
@@ -160,52 +150,46 @@ async function scanPair({
 }) {
   const results = [];
 
-  const feeTiers =
-    pair.legBack.kind === "V3"
-      ? (
-          pair.legBack.v3FeeTiers ||
-          V3_FEE_TIERS
-        )
-      : [pair.legBack.v3Fee];
+  const legOutFees = getFeeTiers(pair.legOut);
+  const legBackFees = getFeeTiers(pair.legBack);
 
-  for (const feeTier of feeTiers) {
-    const candidatePair =
-      pair.legBack.kind === "V3"
-        ? {
-            ...pair,
-            legBack: {
-              ...pair.legBack,
-              v3Fee: feeTier,
-            },
-          }
-        : pair;
+  for (const outFee of legOutFees) {
+    for (const backFee of legBackFees) {
+      const candidatePair = {
+        ...pair,
+        legOut: withFee(pair.legOut, outFee),
+        legBack: withFee(pair.legBack, backFee),
+      };
 
-    for (const tradeSizeHuman of pair.tradeSizes) {
-      try {
-        results.push(
-          await scanTradeSize({
-            provider,
+      for (const tradeSizeHuman of pair.tradeSizes) {
+        try {
+          results.push(
+            await scanTradeSize({
+              provider,
+              pair: candidatePair,
+              tradeSizeHuman,
+              config,
+              gasPriceWei,
+              ethUsdPrice,
+            })
+          );
+        } catch (err) {
+          results.push({
             pair: candidatePair,
             tradeSizeHuman,
-            config,
-            gasPriceWei,
-            ethUsdPrice,
-          })
-        );
-      } catch (err) {
-        results.push({
-          pair: candidatePair,
-          tradeSizeHuman,
-          feeTier,
-          error: err.message,
-        });
+            legOutFee: outFee,
+            legBackFee: backFee,
+            error: err.shortMessage || err.message,
+          });
+        }
       }
     }
   }
 
   return results.sort((a, b) => {
-    if (a.error) return 1;
-    if (b.error) return -1;
+    if (a.error && !b.error) return 1;
+    if (!a.error && b.error) return -1;
+    if (a.error && b.error) return 0;
 
     return a.grossProfit > b.grossProfit
       ? -1
