@@ -30,7 +30,7 @@ async function main() {
   let ethUsdPrice = null;
 
   try {
-    ethUsdPrice = await getEthUsdPrice(provider, config.ethUsdRoute);
+    ethUsdPrice = await getEthUsdPrice(provider);
 
     if (!Number.isFinite(ethUsdPrice) || ethUsdPrice <= 0) {
       throw new Error(`Invalid ETH/USD price returned: ${ethUsdPrice}`);
