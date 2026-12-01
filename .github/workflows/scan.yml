@@ -23,41 +23,105 @@ jobs:
 
       - run: npm ci
 
-      - name: Inspect pair configuration
+      - name: Diagnose Uniswap V3 pools
         env:
+          ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
           PAIRS_CONFIG_JSON: ${{ secrets.PAIRS_CONFIG_JSON }}
         run: |
           node <<'NODE'
-          const pairs = JSON.parse(process.env.PAIRS_CONFIG_JSON);
+          const { ethers } = require("ethers");
 
-          const pick = (obj, keys) =>
-            Object.fromEntries(
-              keys.filter(k => obj?.[k] !== undefined)
-                .map(k => [k, obj[k]])
+          async function main() {
+            const provider = new ethers.JsonRpcProvider(
+              process.env.ARBITRUM_SEPOLIA_RPC_URL
             );
 
-          const fields = [
-            "kind", "router", "factory", "quoter",
-            "tokenIn", "tokenOut", "fee", "feeTier",
-            "pool", "poolAddress"
-          ];
+            const network = await provider.getNetwork();
+            console.log("Chain ID:", network.chainId.toString());
 
-          const safeConfig = pairs.map(p => ({
-            label: p.label,
-            borrowedToken: pick(p.borrowedToken,
-              ["address", "decimals", "symbol", "isWeth"]),
-            intermediateToken: pick(p.intermediateToken,
-              ["address", "decimals", "symbol"]),
-            legOut: pick(p.legOut, fields),
-            legBack: pick(p.legBack, fields),
-            tradeSizes: p.tradeSizes
-          }));
+            if (network.chainId !== 421614n) {
+              throw new Error("Wrong network. Expected Arbitrum Sepolia.");
+            }
 
-          const encoded = Buffer.from(
-            JSON.stringify(safeConfig)
-          ).toString("base64");
+            const pairs = JSON.parse(process.env.PAIRS_CONFIG_JSON);
 
-          console.log("ROUTE_CONFIG_BASE64=" + encoded);
+            const factoryAddress =
+              "0x248AB79Bbb9bC29bB72f7Cd42F17e054Fc40188e";
+
+            const factory = new ethers.Contract(
+              factoryAddress,
+              [
+                "function getPool(address tokenA,address tokenB,uint24 fee) view returns (address pool)"
+              ],
+              provider
+            );
+
+            const poolAbi = [
+              "function liquidity() view returns (uint128)",
+              "function token0() view returns (address)",
+              "function token1() view returns (address)"
+            ];
+
+            for (const pair of pairs) {
+              const tokenIn = pair.intermediateToken.address;
+              const tokenOut = pair.legBack.tokenOut;
+
+              console.log("\nPair:", pair.label);
+              console.log("Return leg:", pair.legBack.kind);
+              console.log("Configured v3Fee:", pair.legBack.v3Fee);
+              console.log("Token in:", tokenIn);
+              console.log("Token out:", tokenOut);
+
+              if (pair.legBack.kind !== "V3") {
+                console.log("Return leg is not V3; skipping.");
+                continue;
+              }
+
+              for (const fee of [100, 500, 3000, 10000]) {
+                try {
+                  const poolAddress = await factory.getPool(
+                    tokenIn,
+                    tokenOut,
+                    fee
+                  );
+
+                  if (poolAddress === ethers.ZeroAddress) {
+                    console.log(`Fee ${fee}: NO POOL`);
+                    continue;
+                  }
+
+                  const pool = new ethers.Contract(
+                    poolAddress,
+                    poolAbi,
+                    provider
+                  );
+
+                  const [liquidity, token0, token1] =
+                    await Promise.all([
+                      pool.liquidity(),
+                      pool.token0(),
+                      pool.token1()
+                    ]);
+
+                  console.log(`Fee ${fee}: POOL FOUND`);
+                  console.log("Address:", poolAddress);
+                  console.log("Liquidity:", liquidity.toString());
+                  console.log("Token0:", token0);
+                  console.log("Token1:", token1);
+                } catch (error) {
+                  console.log(
+                    `Fee ${fee}: ERROR`,
+                    error.shortMessage || error.message
+                  );
+                }
+              }
+            }
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exit(1);
+          });
           NODE
 
       - name: Run scanner
