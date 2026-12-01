@@ -1,0 +1,174 @@
+
+name: Arbitrum Sepolia Uniswap V4 pool check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check exact Aave tokens in Uniswap V4
+        env:
+          RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+        run: |
+          node <<'NODE'
+          const { ethers } = require("ethers");
+
+          async function main() {
+            const rpc = process.env.RPC_URL;
+            if (!rpc) throw new Error("Missing ARBITRUM_SEPOLIA_RPC_URL");
+
+            const provider = new ethers.JsonRpcProvider(rpc);
+            const network = await provider.getNetwork();
+
+            console.log("Chain ID:", network.chainId.toString());
+            if (network.chainId !== 421614n) {
+              throw new Error("Wrong network. Expected Arbitrum Sepolia.");
+            }
+
+            const WETH = "0x1dF462e2712496373A347f8ad10802a5E95f053D";
+            const USDC = "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d";
+
+            const POOL_MANAGER =
+              "0xFB3e0C6F74eB1a21CC1Da29aeC80D2Dfe6C9a317";
+            const STATE_VIEW =
+              "0x9d467fa9062b6e9b1a46e26007ad82db116c67cb";
+            const QUOTER =
+              "0x421A00F1d80D41a8904Ba6079A92A848696f331E";
+
+            for (const [label, address] of [
+              ["Aave WETH", WETH],
+              ["Aave USDC", USDC],
+              ["V4 PoolManager", POOL_MANAGER],
+              ["V4 StateView", STATE_VIEW],
+              ["V4 Quoter", QUOTER]
+            ]) {
+              const code = await provider.getCode(address);
+              console.log(label, code === "0x" ? "MISSING" : "deployed");
+              if (code === "0x") {
+                throw new Error(`${label} has no contract code.`);
+              }
+            }
+
+            const tokenABI = [
+              "function symbol() view returns (string)",
+              "function decimals() view returns (uint8)"
+            ];
+
+            const weth = new ethers.Contract(WETH, tokenABI, provider);
+            const usdc = new ethers.Contract(USDC, tokenABI, provider);
+
+            const [wethSymbol, wethDecimals, usdcSymbol, usdcDecimals] =
+              await Promise.all([
+                weth.symbol(),
+                weth.decimals(),
+                usdc.symbol(),
+                usdc.decimals()
+              ]);
+
+            console.log("\nExact Aave token pair:");
+            console.log(`${wethSymbol}: ${WETH} (${wethDecimals} decimals)`);
+            console.log(`${usdcSymbol}: ${USDC} (${usdcDecimals} decimals)`);
+
+            const stateView = new ethers.Contract(STATE_VIEW, [
+              "function getSlot0(bytes32 poolId) view returns (uint160 sqrtPriceX96, int24 tick, uint24 protocolFee, uint24 lpFee)",
+              "function getLiquidity(bytes32 poolId) view returns (uint128)"
+            ], provider);
+
+            const [token0, token1] =
+              BigInt(WETH.toLowerCase()) < BigInt(USDC.toLowerCase())
+                ? [WETH, USDC]
+                : [USDC, WETH];
+
+            const coder = ethers.AbiCoder.defaultAbiCoder();
+            const hooks = ethers.ZeroAddress;
+
+            const candidates = [
+              { fee: 500, spacing: 10 },
+              { fee: 3000, spacing: 60 },
+              { fee: 10000, spacing: 200 }
+            ];
+
+            let initialized = 0;
+
+            for (const candidate of candidates) {
+              const encoded = coder.encode(
+                ["address", "address", "uint24", "int24", "address"],
+                [
+                  token0,
+                  token1,
+                  candidate.fee,
+                  candidate.spacing,
+                  hooks
+                ]
+              );
+
+              const poolId = ethers.keccak256(encoded);
+
+              console.log(
+                `\nChecking V4 fee ${candidate.fee}, tick spacing ${candidate.spacing}`
+              );
+              console.log("Pool ID:", poolId);
+
+              try {
+                const [slot0, liquidity] = await Promise.all([
+                  stateView.getSlot0(poolId),
+                  stateView.getLiquidity(poolId)
+                ]);
+
+                console.log("sqrtPriceX96:", slot0.sqrtPriceX96.toString());
+                console.log("Tick:", slot0.tick.toString());
+                console.log("LP fee:", slot0.lpFee.toString());
+                console.log("Liquidity:", liquidity.toString());
+
+                if (
+                  slot0.sqrtPriceX96 > 0n &&
+                  liquidity > 0n
+                ) {
+                  initialized++;
+                  console.log("RESULT: INITIALIZED POOL WITH LIQUIDITY");
+                } else {
+                  console.log("RESULT: NO USABLE INITIALIZED LIQUIDITY");
+                }
+              } catch (error) {
+                console.log(
+                  "Pool state check failed:",
+                  error.shortMessage || error.message
+                );
+              }
+            }
+
+            console.log("\n========== FINAL RESULT ==========");
+            console.log("Initialized candidate pools:", initialized);
+
+            if (initialized === 0) {
+              console.log(
+                "No initialized V4 pool with liquidity found for these exact tokens and fee tiers."
+              );
+            } else {
+              console.log(
+                "V4 candidate pool(s) found. A separate quote test is still required."
+              );
+            }
+
+            console.log("READ-ONLY CHECK. NO TRANSACTIONS SUBMITTED.");
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exit(1);
+          });
+          NODE
