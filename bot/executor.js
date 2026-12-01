@@ -2,15 +2,17 @@ const { ethers } = require("ethers");
 const { FLASH_ARB_EXECUTOR_ABI } = require("./abis");
 
 const BPS_DENOMINATOR = 10000n;
-const DEX_KIND = { V2: 0, V3: 1 };
+const DEX_KIND = { V2: 0, V3: 1, ALGEBRA: 2 };
 
 function withSlippage(amount, slippageBps) {
   return (amount * (BPS_DENOMINATOR - slippageBps)) / BPS_DENOMINATOR;
 }
 
 function buildLeg(leg, quotedOut, slippageBps) {
+  const kind = DEX_KIND[leg.kind];
+  if (kind === undefined) throw new Error(`Unsupported DEX kind: ${leg.kind}`);
   return {
-    kind: DEX_KIND[leg.kind],
+    kind,
     router: leg.router,
     tokenOut: leg.tokenOut,
     v3Fee: leg.v3Fee || 0,
