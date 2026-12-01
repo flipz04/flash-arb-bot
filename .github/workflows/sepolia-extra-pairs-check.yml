@@ -1,0 +1,168 @@
+
+name: Arbitrum Sepolia Extra Pair Discovery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-extra-pairs:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check WETH-DAI Uniswap V3 pools
+        env:
+          RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+        run: |
+          node <<'NODE'
+          const { ethers } = require("ethers");
+
+          async function main() {
+            if (!process.env.RPC_URL) {
+              throw new Error("Missing ARBITRUM_SEPOLIA_RPC_URL secret.");
+            }
+
+            const provider = new ethers.JsonRpcProvider(process.env.RPC_URL);
+
+            const network = await provider.getNetwork();
+            if (network.chainId !== 421614n) {
+              throw new Error("Wrong network. Expected Arbitrum Sepolia.");
+            }
+
+            const WETH = "0x1dF462e2712496373A347f8ad10802a5E95f053D";
+            const DAI = "0x59470a5Cd0d97BBf50FC32f476cbbED7c04074A3";
+
+            const FACTORY = "0x248AB79Bbb9bC29bB72f7Cd42F17e054Fc40188e";
+            const QUOTER = "0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B";
+
+            const factory = new ethers.Contract(FACTORY, [
+              "function getPool(address,address,uint24) view returns (address)"
+            ], provider);
+
+            const quoter = new ethers.Contract(QUOTER, [
+              "function quoteExactInputSingle((address tokenIn,address tokenOut,uint256 amountIn,uint24 fee,uint160 sqrtPriceLimitX96)) returns (uint256 amountOut,uint160,uint32,uint256)"
+            ], provider);
+
+            const tokenABI = [
+              "function symbol() view returns (string)",
+              "function decimals() view returns (uint8)"
+            ];
+
+            const weth = new ethers.Contract(WETH, tokenABI, provider);
+            const dai = new ethers.Contract(DAI, tokenABI, provider);
+
+            const [wethSymbol, wethDecimals, daiSymbol, daiDecimals] =
+              await Promise.all([
+                weth.symbol(),
+                weth.decimals(),
+                dai.symbol(),
+                dai.decimals()
+              ]);
+
+            console.log("Chain:", network.chainId.toString());
+            console.log(`${wethSymbol}: ${WETH} (${wethDecimals} decimals)`);
+            console.log(`${daiSymbol}: ${DAI} (${daiDecimals} decimals)`);
+
+            const fees = [100, 500, 3000, 10000];
+            let usablePools = 0;
+
+            for (const fee of fees) {
+              console.log(`\n--- Fee tier ${fee} ---`);
+
+              const poolAddress = await factory.getPool(WETH, DAI, fee);
+
+              if (poolAddress === ethers.ZeroAddress) {
+                console.log("No pool found.");
+                continue;
+              }
+
+              const code = await provider.getCode(poolAddress);
+              if (code === "0x") {
+                console.log("Pool address has no contract code.");
+                continue;
+              }
+
+              const pool = new ethers.Contract(poolAddress, [
+                "function liquidity() view returns (uint128)",
+                "function slot0() view returns (uint160,int24,uint16,uint16,uint16,uint8,bool)"
+              ], provider);
+
+              const [liquidity, slot0] = await Promise.all([
+                pool.liquidity(),
+                pool.slot0()
+              ]);
+
+              console.log("Pool:", poolAddress);
+              console.log("Liquidity:", liquidity.toString());
+              console.log("Tick:", slot0[1].toString());
+
+              if (liquidity === 0n) {
+                console.log("Pool has zero active liquidity.");
+                continue;
+              }
+
+              usablePools++;
+
+              const tests = [
+                {
+                  name: "WETH -> DAI",
+                  tokenIn: WETH,
+                  tokenOut: DAI,
+                  amountIn: ethers.parseUnits("0.0001", wethDecimals),
+                  outputDecimals: daiDecimals,
+                  outputSymbol: daiSymbol
+                },
+                {
+                  name: "DAI -> WETH",
+                  tokenIn: DAI,
+                  tokenOut: WETH,
+                  amountIn: ethers.parseUnits("10", daiDecimals),
+                  outputDecimals: wethDecimals,
+                  outputSymbol: wethSymbol
+                }
+              ];
+
+              for (const test of tests) {
+                try {
+                  const quote = await quoter.quoteExactInputSingle.staticCall({
+                    tokenIn: test.tokenIn,
+                    tokenOut: test.tokenOut,
+                    amountIn: test.amountIn,
+                    fee,
+                    sqrtPriceLimitX96: 0
+                  });
+
+                  console.log(
+                    `${test.name}:`,
+                    ethers.formatUnits(quote.amountOut, test.outputDecimals),
+                    test.outputSymbol
+                  );
+                } catch (error) {
+                  console.log(
+                    `${test.name} quote failed:`,
+                    error.shortMessage || error.message
+                  );
+                }
+              }
+            }
+
+            console.log("\nUsable pools found:", usablePools);
+            console.log("READ-ONLY CHECK: no transactions submitted.");
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exit(1);
+          });
+          NODE
