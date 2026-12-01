@@ -1,0 +1,141 @@
+
+name: Arbitrum Sepolia diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check deployed contract and Aave liquidity
+        env:
+          ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+          AAVE_POOL_ADDRESSES_PROVIDER: ${{ secrets.AAVE_POOL_ADDRESSES_PROVIDER }}
+          CONTRACT_ADDRESS: "0x54DF15269dE9a0A6865eA56f557b5653CD6E4E8B"
+        run: |
+          node <<'NODE'
+          const { ethers } = require("ethers");
+
+          async function main() {
+            const rpc = process.env.ARBITRUM_SEPOLIA_RPC_URL;
+            const providerAddress = process.env.AAVE_POOL_ADDRESSES_PROVIDER;
+            const executorAddress = process.env.CONTRACT_ADDRESS;
+
+            if (!rpc || !providerAddress) {
+              throw new Error("Missing Sepolia RPC or Aave provider secret.");
+            }
+
+            const provider = new ethers.JsonRpcProvider(rpc);
+            const network = await provider.getNetwork();
+
+            console.log("Connected chain:", network.chainId.toString());
+            if (network.chainId !== 421614n) {
+              throw new Error("Wrong network. Expected Arbitrum Sepolia.");
+            }
+
+            async function checkCode(address, label) {
+              const code = await provider.getCode(address);
+              if (code === "0x") throw new Error(`${label} has no contract code: ${address}`);
+              console.log(`${label}: deployed`);
+            }
+
+            await checkCode(executorAddress, "FlashArbExecutor");
+            await checkCode(providerAddress, "Aave addresses provider");
+
+            const executor = new ethers.Contract(executorAddress, [
+              "function ADDRESSES_PROVIDER() view returns (address)",
+              "function POOL() view returns (address)",
+              "function owner() view returns (address)"
+            ], provider);
+
+            const [wiredProvider, wiredPool, owner] = await Promise.all([
+              executor.ADDRESSES_PROVIDER(),
+              executor.POOL(),
+              executor.owner()
+            ]);
+
+            console.log("Executor Aave provider:", wiredProvider);
+            console.log("Executor Aave pool:", wiredPool);
+            console.log("Contract owner:", owner);
+
+            if (wiredProvider.toLowerCase() !== providerAddress.toLowerCase()) {
+              throw new Error("Executor is connected to a different Aave provider.");
+            }
+
+            const addressesProvider = new ethers.Contract(providerAddress, [
+              "function getPool() view returns (address)"
+            ], provider);
+
+            const currentPool = await addressesProvider.getPool();
+            console.log("Provider's current pool:", currentPool);
+
+            if (currentPool.toLowerCase() !== wiredPool.toLowerCase()) {
+              throw new Error("Executor pool does not match provider's current pool.");
+            }
+
+            await checkCode(currentPool, "Aave pool");
+
+            const pool = new ethers.Contract(currentPool, [
+              "function getReserveData(address) view returns (tuple(uint256 configuration,uint128 liquidityIndex,uint128 currentLiquidityRate,uint128 variableBorrowIndex,uint128 currentVariableBorrowRate,uint128 currentStableBorrowRate,uint40 lastUpdateTimestamp,uint16 id,address aTokenAddress,address stableDebtTokenAddress,address variableDebtTokenAddress,address interestRateStrategyAddress,uint128 accruedToTreasury,uint128 unbacked,uint128 isolationModeTotalDebt))"
+            ], provider);
+
+            const erc20 = [
+              "function balanceOf(address) view returns (uint256)",
+              "function decimals() view returns (uint8)",
+              "function symbol() view returns (string)"
+            ];
+
+            const assets = [
+              ["WETH", "0x1dF462e2712496373A347f8ad10802a5E95f053D"],
+              ["USDC", "0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d"]
+            ];
+
+            for (const [label, asset] of assets) {
+              console.log(`\n--- Aave ${label} ---`);
+              await checkCode(asset, `${label} reserve token`);
+
+              const reserve = await pool.getReserveData(asset);
+              const aTokenAddress = reserve.aTokenAddress;
+
+              if (aTokenAddress === ethers.ZeroAddress) {
+                console.log("Reserve is NOT initialized.");
+                continue;
+              }
+
+              const token = new ethers.Contract(asset, erc20, provider);
+              const aToken = new ethers.Contract(aTokenAddress, erc20, provider);
+
+              const [symbol, decimals, liquidity] = await Promise.all([
+                token.symbol(),
+                token.decimals(),
+                aToken.balanceOf(currentPool)
+              ]);
+
+              console.log("Symbol:", symbol);
+              console.log("Decimals:", decimals.toString());
+              console.log("aToken:", aTokenAddress);
+              console.log("Available liquidity:", ethers.formatUnits(liquidity, decimals), symbol);
+            }
+
+            console.log("\nDIAGNOSTICS COMPLETE — no transactions submitted.");
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exit(1);
+          });
+          NODE
