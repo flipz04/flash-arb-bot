@@ -45,4 +45,4 @@ jobs:
           GAS_PRICE_BUFFER_PCT: ${{ secrets.GAS_PRICE_BUFFER_PCT || '20' }}
           ETH_USD_ROUTE_JSON: ${{ secrets.ETH_USD_ROUTE_JSON }}
           PAIRS_CONFIG_JSON: ${{ secrets.PAIRS_CONFIG_JSON }}
-        run: PAIRS_CONFIG_JSON="${PAIRS_CONFIG_JSON:-$(cat bot/pairs.json)}" npm run scan
+        run: PAIRS_CONFIG_JSON="${PAIRS_CONFIG_JSON:-$(cat bot/Pairs.json)}" npm run scan
