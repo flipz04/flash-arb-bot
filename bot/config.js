@@ -5,11 +5,6 @@ const fs = require("fs");
 const path = require("path");
 const { ethers } = require("ethers");
 
-function optionalString(name, fallback) {
-  const value = process.env[name];
-  return value === undefined || value === "" ? fallback : value;
-}
-
 function optionalNumber(name, fallback) {
   const value = process.env[name];
   const result = value === undefined || value === "" ? fallback : Number(value);
@@ -39,13 +34,14 @@ function validateLeg(leg, expectedTokenOut, label) {
     throw new Error(`${label}.tokenOut does not match the configured route token.`);
   }
 
-  if (leg.kind === "V3" || leg.kind === "ALGEBRA") {
-    validAddress(leg.quoter, `${label}.quoter`);
+  if (leg.kind === "V2" || leg.kind === "V3" || leg.kind === "ALGEBRA") {
+    if (leg.kind !== "V2") {
+      validAddress(leg.quoter, `${label}.quoter`);
+    }
   }
 
   if (leg.kind === "V3") {
-    const fees =
-      leg.v3FeeTiers ||
+    const fees = leg.v3FeeTiers ||
       (leg.v3Fee !== undefined ? [leg.v3Fee] : [100, 500, 3000, 10000]);
 
     if (!Array.isArray(fees) || fees.length === 0) {
@@ -62,7 +58,6 @@ function validateLeg(leg, expectedTokenOut, label) {
 
 function loadPairs() {
   const pairsPath = path.join(__dirname, "Pairs.json");
-
   let parsed;
 
   try {
@@ -83,7 +78,6 @@ function loadPairs() {
     if (labels.has(label)) {
       throw new Error(`Duplicate pair label: ${label}`);
     }
-
     labels.add(label);
 
     if (!pair.borrowedToken || !pair.intermediateToken) {
@@ -94,11 +88,7 @@ function loadPairs() {
     validAddress(pair.intermediateToken.address, `${label}.intermediateToken.address`);
 
     for (const token of [pair.borrowedToken, pair.intermediateToken]) {
-      if (
-        !Number.isInteger(token.decimals) ||
-        token.decimals < 0 ||
-        token.decimals > 36
-      ) {
+      if (!Number.isInteger(token.decimals) || token.decimals < 0 || token.decimals > 36) {
         throw new Error(`${label}: invalid decimals for ${token.symbol}.`);
       }
 
@@ -107,10 +97,7 @@ function loadPairs() {
       }
     }
 
-    if (
-      pair.borrowedToken.address.toLowerCase() ===
-      pair.intermediateToken.address.toLowerCase()
-    ) {
+    if (pair.borrowedToken.address.toLowerCase() === pair.intermediateToken.address.toLowerCase()) {
       throw new Error(`${label}: borrowed and intermediate tokens must differ.`);
     }
 
@@ -121,9 +108,8 @@ function loadPairs() {
     for (const size of pair.tradeSizes) {
       try {
         if (!Number.isFinite(Number(size)) || Number(size) <= 0) {
-          throw new Error("Trade size must be a positive finite number.");
+          throw new Error("Trade size must be positive.");
         }
-
         ethers.parseUnits(String(size), pair.borrowedToken.decimals);
       } catch {
         throw new Error(`${label}: invalid trade size ${size}.`);
@@ -140,40 +126,32 @@ function loadPairs() {
   return parsed;
 }
 
+const dryRunValue = (process.env.DRY_RUN ?? "true").toLowerCase();
+
+if (dryRunValue !== "true") {
+  throw new Error("Safety stop: this Sepolia scanner requires DRY_RUN=true.");
+}
+
 const minProfitBufferNumber = optionalNumber("MIN_PROFIT_BUFFER_BPS", 5000);
 const slippageNumber = optionalNumber("SLIPPAGE_BPS", 50);
 const premiumNumber = optionalNumber("AAVE_FLASH_LOAN_PREMIUM_BPS", 5);
 
-if (
-  !Number.isInteger(minProfitBufferNumber) ||
-  minProfitBufferNumber < 0 ||
-  minProfitBufferNumber > 10000
-) {
+if (!Number.isInteger(minProfitBufferNumber) || minProfitBufferNumber < 0 || minProfitBufferNumber > 10000) {
   throw new Error("MIN_PROFIT_BUFFER_BPS must be an integer from 0 to 10000.");
 }
 
-if (
-  !Number.isInteger(slippageNumber) ||
-  slippageNumber < 0 ||
-  slippageNumber > 10000
-) {
+if (!Number.isInteger(slippageNumber) || slippageNumber < 0 || slippageNumber > 10000) {
   throw new Error("SLIPPAGE_BPS must be an integer from 0 to 10000.");
 }
 
-if (
-  !Number.isInteger(premiumNumber) ||
-  premiumNumber < 0 ||
-  premiumNumber > 10000
-) {
+if (!Number.isInteger(premiumNumber) || premiumNumber < 0 || premiumNumber > 10000) {
   throw new Error("AAVE_FLASH_LOAN_PREMIUM_BPS must be an integer from 0 to 10000.");
 }
 
 const config = {
-  rpcUrl: optionalString("ARBITRUM_RPC_URL", ""),
-
-  dryRun: optionalString("DRY_RUN", "true").toLowerCase() !== "false",
-
-  privateKey: process.env.PRIVATE_KEY,
+  rpcUrl: process.env.ARBITRUM_SEPOLIA_RPC_URL || "",
+  dryRun: true,
+  privateKey: undefined,
   contractAddress: process.env.CONTRACT_ADDRESS,
 
   aaveFlashLoanPremiumBps: BigInt(premiumNumber),
@@ -188,7 +166,7 @@ const config = {
 };
 
 if (!config.rpcUrl) {
-  throw new Error("ARBITRUM_RPC_URL is required.");
+  throw new Error("ARBITRUM_SEPOLIA_RPC_URL is required.");
 }
 
 if (config.minProfitUsd < 0 || config.gasPriceBufferPct < 0) {
