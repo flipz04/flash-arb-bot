@@ -5,6 +5,7 @@ const { maybeExecute } = require("./executor");
 
 async function main() {
   console.log(`flash-arb-bot scan starting - DRY_RUN=${config.dryRun} - ${new Date().toISOString()}`);
+
   if (config.dryRun) {
     console.log("Running in SIMULATION mode: opportunities are logged, no transaction is sent.");
   }
@@ -15,6 +16,7 @@ async function main() {
     provider.getFeeData(),
     getEthUsdPrice(provider, config.ethUsdRoute),
   ]);
+
   const gasPriceWei = feeData.gasPrice ?? feeData.maxFeePerGas ?? 0n;
 
   if (ethUsdPrice !== null) {
@@ -29,21 +31,39 @@ async function main() {
 
   for (const pair of config.pairs) {
     console.log(`\nScanning ${pair.label} ...`);
-    const results = await scanPair({ provider, pair, config, gasPriceWei, ethUsdPrice });
+
+    const results = await scanPair({
+      provider,
+      pair,
+      config,
+      gasPriceWei,
+      ethUsdPrice,
+    });
 
     for (const result of results) {
       scanned += 1;
 
+      const feeLabel = result.feeTier !== null && result.feeTier !== undefined
+        ? ` [V3 fee ${result.feeTier}]`
+        : "";
+
       if (result.error) {
-        console.log(`  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}: ERROR - ${result.error}`);
+        console.log(`  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: ERROR - ${result.error}`);
         continue;
       }
 
-      const profitStr = ethers.formatUnits(result.grossProfit, pair.borrowedToken.decimals);
-      const usdStr = result.netProfitUsd !== null ? ` (~$${result.netProfitUsd.toFixed(2)} net)` : "";
+      const profitStr = ethers.formatUnits(
+        result.grossProfit,
+        pair.borrowedToken.decimals
+      );
+
+      const usdStr = result.netProfitUsd !== null
+        ? ` (~$${result.netProfitUsd.toFixed(2)} net)`
+        : "";
+
       console.log(
-        `  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}: gross profit ${profitStr} ` +
-          `${pair.borrowedToken.symbol}${usdStr}${result.isOpportunity ? " -> OPPORTUNITY" : ""}`
+        `  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: gross profit ${profitStr} ` +
+        `${pair.borrowedToken.symbol}${usdStr}${result.isOpportunity ? " -> OPPORTUNITY" : ""}`
       );
 
       if (result.isOpportunity) {
@@ -56,7 +76,7 @@ async function main() {
 
   console.log(
     `\nDone: ${scanned} quotes checked, ${opportunities} opportunit${opportunities === 1 ? "y" : "ies"} found, ` +
-      `${executed} transaction attempt(s).`
+    `${executed} transaction attempt(s).`
   );
 }
 
@@ -65,4 +85,4 @@ main()
   .catch((err) => {
     console.error("flash-arb-bot scan failed:", err);
     process.exit(1);
-  });
+  }); I'm
