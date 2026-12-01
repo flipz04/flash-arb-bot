@@ -8,17 +8,41 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-import {IUniswapV2Router02Like} from "./interfaces/IUniswapV2Router02Like.sol";
-import {ISwapRouterV3Like} from "./interfaces/ISwapRouterV3Like.sol";
+/// @notice Uniswap SwapRouter02 interface.
+/// Its ExactInputSingleParams does NOT contain a deadline field.
+interface ISwapRouter02Like {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        uint24 fee;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 sqrtPriceLimitX96;
+    }
 
-/// @title FlashArbExecutor
-/// @notice Borrows a token with zero collateral via an Aave V3 simple flash loan, swaps it out
-///         and back across two DEX routers, repays the loan + premium, and forwards any surplus
-///         to the owner. The whole trade is one atomic transaction: if the round trip does not
-///         clear `minProfit`, the `NOT_PROFITABLE` require reverts everything (including the
-///         swaps and the loan itself), so an unprofitable attempt never touches borrowed capital
-///         — the caller only loses the gas spent submitting it.
-contract FlashArbExecutor is FlashLoanSimpleReceiverBase, Ownable, ReentrancyGuard {
+    function exactInputSingle(ExactInputSingleParams calldata params)
+        external
+        payable
+        returns (uint256 amountOut);
+}
+
+/// @notice Standard Uniswap V2-compatible router interface.
+interface IUniswapV2Router02Like {
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external returns (uint256[] memory amounts);
+}
+
+contract FlashArbExecutor is
+    FlashLoanSimpleReceiverBase,
+    Ownable,
+    ReentrancyGuard
+{
     using SafeERC20 for IERC20;
 
     enum DexKind {
@@ -30,14 +54,14 @@ contract FlashArbExecutor is FlashLoanSimpleReceiverBase, Ownable, ReentrancyGua
         DexKind kind;
         address router;
         address tokenOut;
-        uint24 v3Fee; // pool fee tier in hundredths of a bip; only used when kind == V3
+        uint24 v3Fee;
         uint256 minAmountOut;
     }
 
     struct ArbParams {
-        Leg leg1; // borrowed token -> intermediate token
-        Leg leg2; // intermediate token -> borrowed token
-        uint256 minProfit; // minimum net profit required (borrowed token units), else revert
+        Leg leg1;
+        Leg leg2;
+        uint256 minProfit;
         uint256 deadline;
     }
 
@@ -50,40 +74,62 @@ contract FlashArbExecutor is FlashLoanSimpleReceiverBase, Ownable, ReentrancyGua
     );
 
     constructor(address addressesProvider, address initialOwner)
-        FlashLoanSimpleReceiverBase(IPoolAddressesProvider(addressesProvider))
+        FlashLoanSimpleReceiverBase(
+            IPoolAddressesProvider(addressesProvider)
+        )
         Ownable(initialOwner)
     {}
 
-    /// @notice Kicks off the flash loan + arbitrage. Restricted to the owner (the wallet the
-    ///         off-chain bot signs with) so nobody else can force this contract to trade.
-    function startArbitrage(address borrowedToken, uint256 amount, ArbParams calldata params)
-        external
-        onlyOwner
-        nonReentrant
-    {
+    function startArbitrage(
+        address borrowedToken,
+        uint256 amount,
+        ArbParams calldata params
+    ) external onlyOwner nonReentrant {
         require(block.timestamp <= params.deadline, "EXPIRED");
+
         bytes memory data = abi.encode(params);
-        POOL.flashLoanSimple(address(this), borrowedToken, amount, data, 0);
+
+        POOL.flashLoanSimple(
+            address(this),
+            borrowedToken,
+            amount,
+            data,
+            0
+        );
     }
 
-    /// @dev Aave V3 callback. Must be called by the Pool, mid-flashloan, with this contract as
-    ///      the initiator (i.e. only reachable via startArbitrage).
-    function executeOperation(address asset, uint256 amount, uint256 premium, address initiator, bytes calldata params)
-        external
-        override
-        returns (bool)
-    {
+    function executeOperation(
+        address asset,
+        uint256 amount,
+        uint256 premium,
+        address initiator,
+        bytes calldata params
+    ) external override returns (bool) {
         require(msg.sender == address(POOL), "CALLER_NOT_POOL");
         require(initiator == address(this), "UNTRUSTED_INITIATOR");
 
         ArbParams memory arb = abi.decode(params, (ArbParams));
+
         require(block.timestamp <= arb.deadline, "EXPIRED");
 
-        uint256 intermediateOut = _swap(arb.leg1, asset, amount);
-        uint256 finalOut = _swap(arb.leg2, arb.leg1.tokenOut, intermediateOut);
+        uint256 intermediateOut = _swap(
+            arb.leg1,
+            asset,
+            amount
+        );
+
+        uint256 finalOut = _swap(
+            arb.leg2,
+            arb.leg1.tokenOut,
+            intermediateOut
+        );
 
         uint256 totalOwed = amount + premium;
-        require(finalOut >= totalOwed + arb.minProfit, "NOT_PROFITABLE");
+
+        require(
+            finalOut >= totalOwed + arb.minProfit,
+            "NOT_PROFITABLE"
+        );
 
         uint256 profit = finalOut - totalOwed;
 
@@ -93,44 +139,77 @@ contract FlashArbExecutor is FlashLoanSimpleReceiverBase, Ownable, ReentrancyGua
             IERC20(asset).safeTransfer(owner(), profit);
         }
 
-        emit ArbitrageExecuted(initiator, asset, amount, premium, profit);
+        emit ArbitrageExecuted(
+            initiator,
+            asset,
+            amount,
+            premium,
+            profit
+        );
+
         return true;
     }
 
-    function _swap(Leg memory leg, address tokenIn, uint256 amountIn) internal returns (uint256) {
-        IERC20(tokenIn).forceApprove(leg.router, amountIn);
+    function _swap(
+        Leg memory leg,
+        address tokenIn,
+        uint256 amountIn
+    ) internal returns (uint256) {
+        IERC20(tokenIn).forceApprove(
+            leg.router,
+            amountIn
+        );
 
         if (leg.kind == DexKind.V2) {
             address[] memory path = new address[](2);
+
             path[0] = tokenIn;
             path[1] = leg.tokenOut;
-            uint256[] memory amounts = IUniswapV2Router02Like(leg.router).swapExactTokensForTokens(
-                amountIn, leg.minAmountOut, path, address(this), block.timestamp
-            );
+
+            uint256[] memory amounts =
+                IUniswapV2Router02Like(leg.router)
+                    .swapExactTokensForTokens(
+                        amountIn,
+                        leg.minAmountOut,
+                        path,
+                        address(this),
+                        block.timestamp
+                    );
+
             return amounts[amounts.length - 1];
         }
 
-        ISwapRouterV3Like.ExactInputSingleParams memory p = ISwapRouterV3Like.ExactInputSingleParams({
-            tokenIn: tokenIn,
-            tokenOut: leg.tokenOut,
-            fee: leg.v3Fee,
-            recipient: address(this),
-            deadline: block.timestamp,
-            amountIn: amountIn,
-            amountOutMinimum: leg.minAmountOut,
-            sqrtPriceLimitX96: 0
-        });
-        return ISwapRouterV3Like(leg.router).exactInputSingle(p);
+        ISwapRouter02Like.ExactInputSingleParams memory p =
+            ISwapRouter02Like.ExactInputSingleParams({
+                tokenIn: tokenIn,
+                tokenOut: leg.tokenOut,
+                fee: leg.v3Fee,
+                recipient: address(this),
+                amountIn: amountIn,
+                amountOutMinimum: leg.minAmountOut,
+                sqrtPriceLimitX96: 0
+            });
+
+        return ISwapRouter02Like(leg.router).exactInputSingle(p);
     }
 
-    /// @notice Recover any ERC20 left in the contract (e.g. dust from a partially filled trade).
-    function sweepToken(address token, address to) external onlyOwner {
-        IERC20(token).safeTransfer(to, IERC20(token).balanceOf(address(this)));
+    function sweepToken(
+        address token,
+        address to
+    ) external onlyOwner {
+        IERC20(token).safeTransfer(
+            to,
+            IERC20(token).balanceOf(address(this))
+        );
     }
 
-    /// @notice Recover any native ETH sent to the contract.
-    function sweepNative(address payable to) external onlyOwner {
-        (bool success,) = to.call{value: address(this).balance}("");
+    function sweepNative(
+        address payable to
+    ) external onlyOwner {
+        (bool success, ) = to.call{
+            value: address(this).balance
+        }("");
+
         require(success, "NATIVE_SWEEP_FAILED");
     }
 
