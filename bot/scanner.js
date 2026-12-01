@@ -20,6 +20,10 @@ const CHAINLINK_ABI = [
   "function latestRoundData() view returns (uint80,int256,uint256,uint256,uint80)"
 ];
 
+const EXECUTOR_OWNER_ABI = [
+  "function owner() view returns (address)"
+];
+
 const executorInterface = new ethers.Interface(FLASH_ARB_EXECUTOR_ABI);
 
 async function getEthUsdPrice(provider) {
@@ -96,9 +100,21 @@ function buildTransactionData({
   grossProfit,
   config,
 }) {
+  if (grossProfit <= 0n) {
+    throw new Error("Cannot build arbitrage calldata for a losing trade.");
+  }
+
   const params = {
-    leg1: buildLeg(pair.legOut, intermediateOut, config.slippageBps),
-    leg2: buildLeg(pair.legBack, finalOut, config.slippageBps),
+    leg1: buildLeg(
+      pair.legOut,
+      intermediateOut,
+      config.slippageBps
+    ),
+    leg2: buildLeg(
+      pair.legBack,
+      finalOut,
+      config.slippageBps
+    ),
     minProfit:
       (grossProfit * config.minProfitBufferBps) /
       BPS_DENOMINATOR,
@@ -119,12 +135,16 @@ async function estimateGasCostUsd({
   finalOut,
   grossProfit,
   config,
-  gasPriceWei,
   ethUsdPrice,
   blockTag,
 }) {
+  // Losing and break-even trades do not need gas estimation.
+  // This also prevents negative BigInts entering uint256 calldata.
+  if (grossProfit <= 0n) return null;
+
+  if (ethUsdPrice === null || ethUsdPrice <= 0) return null;
+
   if (!config.contractAddress) return null;
-  if (ethUsdPrice === null || gasPriceWei <= 0n) return null;
 
   if (!ethers.isAddress(config.contractAddress)) {
     throw new Error("CONTRACT_ADDRESS is invalid.");
@@ -139,30 +159,55 @@ async function estimateGasCostUsd({
     config,
   });
 
+  // Read the actual owner from the deployed executor.
+  // startArbitrage() is protected by onlyOwner.
+  const executor = new ethers.Contract(
+    config.contractAddress,
+    EXECUTOR_OWNER_ABI,
+    provider
+  );
+
+  const owner = await executor.owner({ blockTag });
+
+  if (!ethers.isAddress(owner)) {
+    throw new Error("Could not read a valid executor owner address.");
+  }
+
   const nodeInterface = new ethers.Contract(
     NODE_INTERFACE_ADDRESS,
     NODE_INTERFACE_ABI,
     provider
   );
 
+  // Simulate the transaction as the actual executor owner.
   const components =
     await nodeInterface.gasEstimateComponents.staticCall(
       config.contractAddress,
       false,
       transactionData,
-      { blockTag }
+      {
+        blockTag,
+        from: owner,
+      }
     );
 
   const totalGasEstimate = components.gasEstimate;
+  const baseFee = components.baseFee;
 
   if (totalGasEstimate <= 0n) {
     throw new Error("Arbitrum returned an invalid gas estimate.");
   }
 
-  const bufferedGasPrice =
-    (gasPriceWei * BigInt(100 + config.gasPriceBufferPct)) / 100n;
+  if (baseFee <= 0n) {
+    throw new Error("Arbitrum returned an invalid base fee.");
+  }
 
-  const totalCostWei = totalGasEstimate * bufferedGasPrice;
+  // Arbitrum's gasEstimate includes the L1 posting-cost buffer.
+  // Multiply by the returned L2 base fee to estimate total ETH cost.
+  const bufferedBaseFee =
+    (baseFee * BigInt(100 + config.gasPriceBufferPct)) / 100n;
+
+  const totalCostWei = totalGasEstimate * bufferedBaseFee;
 
   return (
     Number(ethers.formatUnits(totalCostWei, 18)) *
@@ -189,7 +234,6 @@ async function scanTradeSize({
   pair,
   tradeSizeHuman,
   config,
-  gasPriceWei,
   ethUsdPrice,
   quoteBlockNumber,
 }) {
@@ -229,7 +273,6 @@ async function scanTradeSize({
     finalOut,
     grossProfit,
     config,
-    gasPriceWei,
     ethUsdPrice,
     blockTag: quoteBlockNumber,
   });
@@ -271,7 +314,6 @@ async function scanPair({
   provider,
   pair,
   config,
-  gasPriceWei,
   ethUsdPrice,
 }) {
   const quoteBlockNumber = await provider.getBlockNumber();
@@ -296,7 +338,6 @@ async function scanPair({
               pair: candidatePair,
               tradeSizeHuman,
               config,
-              gasPriceWei,
               ethUsdPrice,
               quoteBlockNumber,
             })
