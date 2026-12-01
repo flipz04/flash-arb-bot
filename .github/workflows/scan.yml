@@ -1,3 +1,4 @@
+
 name: Flash arb scan
 
 on:
@@ -22,10 +23,41 @@ jobs:
 
       - run: npm ci
 
+      - name: Inspect pair configuration
+        env:
+          PAIRS_CONFIG_JSON: ${{ secrets.PAIRS_CONFIG_JSON }}
+        run: |
+          node <<'NODE'
+          const pairs = JSON.parse(process.env.PAIRS_CONFIG_JSON);
+
+          const pick = (obj, keys) =>
+            Object.fromEntries(
+              keys.filter(k => obj?.[k] !== undefined)
+                .map(k => [k, obj[k]])
+            );
+
+          const fields = [
+            "kind", "router", "factory", "quoter",
+            "tokenIn", "tokenOut", "fee", "feeTier",
+            "pool", "poolAddress"
+          ];
+
+          console.log(JSON.stringify(pairs.map(p => ({
+            label: p.label,
+            borrowedToken: pick(p.borrowedToken,
+              ["address", "decimals", "symbol", "isWeth"]),
+            intermediateToken: pick(p.intermediateToken,
+              ["address", "decimals", "symbol"]),
+            legOut: pick(p.legOut, fields),
+            legBack: pick(p.legBack, fields),
+            tradeSizes: p.tradeSizes
+          })), null, 2));
+          NODE
+
       - name: Run scanner
         env:
           ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
-          DRY_RUN: ${{ secrets.DRY_RUN || 'true' }}
+          DRY_RUN: "true"
           PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
           CONTRACT_ADDRESS: ${{ secrets.CONTRACT_ADDRESS }}
           AAVE_FLASH_LOAN_PREMIUM_BPS: ${{ secrets.AAVE_FLASH_LOAN_PREMIUM_BPS || '5' }}
