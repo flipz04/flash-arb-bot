@@ -5,11 +5,9 @@ const { quoteV3, quoteAlgebra } = require("./prices");
 const CHAIN_ID = 42161n;
 
 const ADDRESSES = {
-  WETH: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+  WETH: "0x82aF49447D8A07e3bd95BD0d56f35241523fBab1",
   USDC: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-
   AAVE_POOL: "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
-
   UNISWAP_QUOTER: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
   CAMELOT_QUOTER: "0x0Fc73040b26E9bC8514fA028D998E73A254Fa76E",
 };
@@ -60,16 +58,20 @@ function showAmount(amount, decimals) {
 }
 
 async function main() {
-  const rpcUrl = process.env.ARBITRUM_RPC_URL;
-
-  if (!rpcUrl) {
-    throw new Error("ARBITRUM_RPC_URL secret is missing.");
-  }
+  const rpcUrl =
+    process.env.ARBITRUM_RPC_URL || "https://arb1.arbitrum.io/rpc";
 
   console.log("========================================");
   console.log("ARBITRUM ONE CROSS-DEX DISCOVERY");
   console.log("READ ONLY - NO TRANSACTIONS");
   console.log("========================================");
+  console.log(
+    `RPC endpoint: ${
+      process.env.ARBITRUM_RPC_URL
+        ? "custom environment URL"
+        : "official public Arbitrum One endpoint"
+    }`
+  );
 
   const provider = new ethers.JsonRpcProvider(rpcUrl);
   const network = await provider.getNetwork();
@@ -154,7 +156,9 @@ async function main() {
 
   for (const size of SIZES) {
     const amountIn = ethers.parseUnits(size, 18);
-    const premium = (amountIn * premiumBps + 5000n) / BPS;
+
+    // Round the flash-loan premium up to avoid understating the fee.
+    const premium = (amountIn * premiumBps + BPS - 1n) / BPS;
 
     console.log(`\n========== ${size} WETH ==========`);
 
