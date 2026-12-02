@@ -5,11 +5,11 @@ const { quoteV3, quoteAlgebra } = require("./prices");
 const CHAIN_ID = 42161n;
 
 const ADDRESSES = {
-  WETH: "0x82aF49447D8A07e3bd95BD0d56f35241523fBab1",
-  USDC: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-  AAVE_POOL: "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
-  UNISWAP_QUOTER: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
-  CAMELOT_QUOTER: "0x0Fc73040b26E9bC8514fA028D998E73A254Fa76E",
+  WETH: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+  USDC: "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+  AAVE_POOL: "0x794a61358d6845594f94dc1db02a252b5b4814ad",
+  UNISWAP_QUOTER: "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
+  CAMELOT_QUOTER: "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
 };
 
 const AAVE_ABI = [
@@ -65,6 +65,7 @@ async function main() {
   console.log("ARBITRUM ONE CROSS-DEX DISCOVERY");
   console.log("READ ONLY - NO TRANSACTIONS");
   console.log("========================================");
+
   console.log(
     `RPC endpoint: ${
       process.env.ARBITRUM_RPC_URL
@@ -156,8 +157,6 @@ async function main() {
 
   for (const size of SIZES) {
     const amountIn = ethers.parseUnits(size, 18);
-
-    // Round the flash-loan premium up to avoid understating the fee.
     const premium = (amountIn * premiumBps + BPS - 1n) / BPS;
 
     console.log(`\n========== ${size} WETH ==========`);
