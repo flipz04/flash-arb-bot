@@ -181,11 +181,41 @@ async function main() {
   console.log("Successful route quotes:", successfulQuotes);
   console.log("Route: Camelot Algebra -> Uniswap V3");
   console.log("Borrow amount:", best.sizeText, "WETH");
-  console.log("ARB received:", ethers.formatUnits(best.intermediateOut, 18));
+  console.log(
+    "ARB received:",
+    ethers.formatUnits(best.intermediateOut, 18)
+  );
   console.log("Uniswap fee tier:", best.fee);
-  console.log("Expected WETH returned:", ethers.formatEther(best.finalOut));
-  console.log("Aave premium:", ethers.formatEther(best.premium), "WETH");
-  console.log("Surplus before gas:", ethers.formatEther(best.surplus), "WETH");
+  console.log(
+    "Expected WETH returned:",
+    ethers.formatEther(best.finalOut)
+  );
+  console.log(
+    "Aave premium:",
+    ethers.formatEther(best.premium),
+    "WETH"
+  );
+  console.log(
+    "Surplus before gas:",
+    ethers.formatEther(best.surplus),
+    "WETH"
+  );
+
+  // Do not deploy or simulate a flash loan if the quote
+  // cannot repay the borrowed amount plus Aave's premium.
+  if (best.surplus <= 0n) {
+    console.log("\n========== ROUTE REJECTED ==========");
+    console.log("Result: NOT PROFITABLE");
+    console.log("Reason: Return does not cover principal and Aave premium.");
+    console.log("Executor deployment skipped.");
+    console.log("Flash-loan simulation skipped.");
+    console.log("Workflow completed normally.");
+    console.log("\nNo transaction was sent to Arbitrum mainnet.");
+    return;
+  }
+
+  console.log("\nRoute is positive before gas.");
+  console.log("Proceeding with local flash-loan simulation.");
 
   const factory = await hre.ethers.getContractFactory(
     "FlashArbExecutor",
