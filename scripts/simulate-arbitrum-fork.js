@@ -27,9 +27,10 @@ const ERC20_ABI = [
 const BPS = 10000n;
 const SLIPPAGE_BPS = 30n;
 
-const MAX_SIMULATIONS = 30;
+const MAX_SIMULATIONS = 12;
+const SIMULATION_CONCURRENCY = 3;
 const QUOTE_CONCURRENCY = 10;
-const PROGRESS_INTERVAL = 250;
+const PROGRESS_INTERVAL = 50;
 
 const UNISWAP_FEES = [100, 500, 3000, 10000];
 
@@ -64,12 +65,16 @@ function minimumOut(amount) {
   return amount * (BPS - SLIPPAGE_BPS) / BPS;
 }
 
-async function getTokenInfo(provider, token) {
-  const contract = new ethers.Contract(
+function getTokenInfoContract(provider, token) {
+  return new ethers.Contract(
     token.address,
     ERC20_ABI,
     provider
   );
+}
+
+async function getTokenInfo(provider, token) {
+  const contract = getTokenInfoContract(provider, token);
 
   const [decimals, symbol] = await Promise.all([
     contract.decimals(),
@@ -83,8 +88,8 @@ async function getTokenInfo(provider, token) {
   };
 }
 
-// Bounded concurrency prevents sequential RPC bottlenecks
-// without overwhelming the RPC provider.
+// Bounded concurrency keeps RPC work parallel without
+// sending an unlimited number of simultaneous requests.
 async function mapLimit(items, limit, worker) {
   const results = new Array(items.length);
   let nextIndex = 0;
@@ -101,12 +106,14 @@ async function mapLimit(items, limit, worker) {
     }
   }
 
-  const workers = Array.from(
-    { length: Math.min(limit, items.length) },
-    () => runWorker()
-  );
+  const workerCount = Math.min(limit, items.length);
 
-  await Promise.all(workers);
+  await Promise.all(
+    Array.from(
+      { length: workerCount },
+      () => runWorker()
+    )
+  );
 
   return results;
 }
@@ -130,53 +137,67 @@ function quoteCacheKey(
   ].join(":");
 }
 
-async function getActiveBorrowAssets(provider, aave) {
+async function getActiveBorrowAssets(
+  provider,
+  aave,
+  tokenInfoByAddress
+) {
   const reserves = await aave.getReservesList();
 
   const reserveSet = new Set(
     reserves.map(address => address.toLowerCase())
   );
 
-  const active = [];
+  const eligibleTokens = TOKEN_CANDIDATES.filter(token =>
+    reserveSet.has(token.address.toLowerCase())
+  );
 
-  for (const token of TOKEN_CANDIDATES) {
-    if (!reserveSet.has(token.address.toLowerCase())) {
-      continue;
-    }
+  const results = await mapLimit(
+    eligibleTokens,
+    10,
+    async token => {
+      try {
+        const config = await aave.getConfiguration(token.address);
+        const data = BigInt(config.data ?? config[0] ?? config);
 
-    try {
-      const config = await aave.getConfiguration(token.address);
-      const data = config.data ?? config[0] ?? config;
+        const isActive = ((data >> 56n) & 1n) === 1n;
+        const isFrozen = ((data >> 57n) & 1n) === 1n;
+        const isPaused = ((data >> 60n) & 1n) === 1n;
+        const flashLoanEnabled = ((data >> 63n) & 1n) === 1n;
 
-      const isActive = ((data >> 56n) & 1n) === 1n;
-      const isFrozen = ((data >> 57n) & 1n) === 1n;
-      const isPaused = ((data >> 60n) & 1n) === 1n;
-      const flashLoanEnabled = ((data >> 63n) & 1n) === 1n;
+        if (
+          !isActive ||
+          isFrozen ||
+          isPaused ||
+          !flashLoanEnabled
+        ) {
+          return null;
+        }
 
-      if (
-        !isActive ||
-        isFrozen ||
-        isPaused ||
-        !flashLoanEnabled
-      ) {
-        continue;
+        const info = tokenInfoByAddress.get(
+          token.address.toLowerCase()
+        );
+
+        if (!info) {
+          return null;
+        }
+
+        console.log("Aave reserve available:", info.symbol);
+
+        return info;
+      } catch (error) {
+        console.log(
+          "Reserve skipped:",
+          token.symbol,
+          errorMessage(error)
+        );
+
+        return null;
       }
-
-      const info = await getTokenInfo(provider, token);
-
-      active.push(info);
-
-      console.log("Aave reserve available:", info.symbol);
-    } catch (error) {
-      console.log(
-        "Reserve skipped:",
-        token.symbol,
-        errorMessage(error)
-      );
     }
-  }
+  );
 
-  return active;
+  return results.filter(Boolean);
 }
 
 async function quoteRoute(
@@ -256,7 +277,6 @@ async function discoverRoutes(
   blockNumber,
   premiumBps
 ) {
-  const candidates = [];
   const quoteCache = new Map();
 
   let quoteFailures = 0;
@@ -300,7 +320,7 @@ async function discoverRoutes(
     return quoteCache.get(key);
   }
 
-  // Build all first-leg tasks.
+  // Build the complete first-leg task list.
   const firstLegTasks = [];
 
   for (const borrowToken of borrowTokens) {
@@ -341,8 +361,8 @@ async function discoverRoutes(
   }
 
   console.log("First-leg quotes:", firstLegTasks.length);
+  console.log("Quote concurrency:", QUOTE_CONCURRENCY);
 
-  // First-leg quotes run concurrently.
   const firstLegResults = await mapLimit(
     firstLegTasks,
     QUOTE_CONCURRENCY,
@@ -386,7 +406,7 @@ async function discoverRoutes(
 
   const validFirstLegs = firstLegResults.filter(Boolean);
 
-  // Build second-leg tasks only for successful first legs.
+  // Only successful first-leg quotes get second-leg tasks.
   const secondLegTasks = [];
 
   for (const first of validFirstLegs) {
@@ -406,7 +426,6 @@ async function discoverRoutes(
 
   completedQuotes = 0;
 
-  // Second-leg quotes also run concurrently.
   const secondLegResults = await mapLimit(
     secondLegTasks,
     QUOTE_CONCURRENCY,
@@ -482,9 +501,7 @@ async function discoverRoutes(
     }
   );
 
-  candidates.push(
-    ...secondLegResults.filter(Boolean)
-  );
+  const candidates = secondLegResults.filter(Boolean);
 
   candidates.sort((a, b) => {
     if (a.profitBps > b.profitBps) return -1;
@@ -545,19 +562,13 @@ async function simulateCandidate(
     0n
   );
 
-  // Full transaction simulation on the local fork.
-  await executor.startArbitrage.staticCall(
+  // estimateGas performs an execution simulation and detects reverts.
+  // A separate staticCall would repeat the same simulation.
+  const gasEstimate = await executor.startArbitrage.estimateGas(
     candidate.borrowToken.address,
     candidate.amountIn,
     params
   );
-
-  const gasEstimate =
-    await executor.startArbitrage.estimateGas(
-      candidate.borrowToken.address,
-      candidate.amountIn,
-      params
-    );
 
   return {
     candidate,
@@ -572,6 +583,8 @@ async function main() {
 
   console.log("LOCAL FORK ONLY — no mainnet transaction.");
   console.log("Quote concurrency:", QUOTE_CONCURRENCY);
+  console.log("Simulation concurrency:", SIMULATION_CONCURRENCY);
+  console.log("Maximum full simulations:", MAX_SIMULATIONS);
 
   if (process.env.FORK_ARBITRUM !== "true") {
     throw new Error(
@@ -587,7 +600,7 @@ async function main() {
 
   const provider = hre.ethers.provider;
 
-  // Work around Hardhat's fork hardfork-history issue.
+  // Retained from the previous fork configuration workaround.
   await provider.send("hardhat_mine", ["0x1"]);
 
   const network = await provider.getNetwork();
@@ -631,25 +644,38 @@ async function main() {
     "bps"
   );
 
-  const allTokens = [];
+  // Load token metadata concurrently instead of serially.
+  const tokenResults = await mapLimit(
+    TOKEN_CANDIDATES,
+    10,
+    async token => {
+      try {
+        return await getTokenInfo(provider, token);
+      } catch (error) {
+        console.log(
+          "Token skipped:",
+          token.symbol,
+          errorMessage(error)
+        );
 
-  for (const token of TOKEN_CANDIDATES) {
-    try {
-      allTokens.push(
-        await getTokenInfo(provider, token)
-      );
-    } catch (error) {
-      console.log(
-        "Token skipped:",
-        token.symbol,
-        errorMessage(error)
-      );
+        return null;
+      }
     }
-  }
+  );
+
+  const allTokens = tokenResults.filter(Boolean);
+
+  const tokenInfoByAddress = new Map(
+    allTokens.map(token => [
+      token.address.toLowerCase(),
+      token,
+    ])
+  );
 
   const borrowTokens = await getActiveBorrowAssets(
     provider,
-    aave
+    aave,
+    tokenInfoByAddress
   );
 
   if (borrowTokens.length === 0) {
@@ -721,44 +747,51 @@ async function main() {
     await executor.getAddress()
   );
 
-  console.log(
-    "\n========================================"
-  );
-
+  console.log("\n========================================");
   console.log(" FULL FORK SIMULATIONS");
   console.log("========================================");
 
-  const passed = [];
   const toTest = candidates.slice(0, MAX_SIMULATIONS);
 
-  for (let i = 0; i < toTest.length; i++) {
-    const candidate = toTest[i];
+  console.log(
+    `Testing ${toTest.length} candidates with concurrency ${SIMULATION_CONCURRENCY}`
+  );
 
-    console.log(
-      `\nTesting ${i + 1}/${toTest.length}:`,
-      describeCandidate(candidate)
-    );
-
-    try {
-      const result = await simulateCandidate(
-        executor,
-        candidate,
-        forkBlock
-      );
-
-      passed.push(result);
-
-      console.log("SIMULATION PASSED");
-
+  // estimateGas calls are read-only simulations, so these can
+  // run concurrently against the same local fork state.
+  const simulationResults = await mapLimit(
+    toTest,
+    SIMULATION_CONCURRENCY,
+    async (candidate, index) => {
       console.log(
-        "Estimated gas:",
-        result.gasEstimate.toString()
+        `\nTesting ${index + 1}/${toTest.length}:`,
+        describeCandidate(candidate)
       );
-    } catch (error) {
-      console.log("SIMULATION FAILED:");
-      console.log(errorMessage(error));
+
+      try {
+        const result = await simulateCandidate(
+          executor,
+          candidate,
+          forkBlock
+        );
+
+        console.log("SIMULATION PASSED");
+        console.log(
+          "Estimated gas:",
+          result.gasEstimate.toString()
+        );
+
+        return result;
+      } catch (error) {
+        console.log("SIMULATION FAILED:");
+        console.log(errorMessage(error));
+
+        return null;
+      }
     }
-  }
+  );
+
+  const passed = simulationResults.filter(Boolean);
 
   console.log("\n========================================");
   console.log(" FINAL RESULTS");
