@@ -1,3 +1,4 @@
+
 const { ethers } = require("ethers");
 const { quoteV3, quoteAlgebra } = require("./prices");
 
@@ -7,12 +8,9 @@ const ADDRESSES = {
   WETH: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
   USDC: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
 
-  AAVE_POOL: "0x794a61358D6845594F94c1DB02A252b5b4814aD",
+  AAVE_POOL: "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
 
-  UNISWAP_ROUTER: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
   UNISWAP_QUOTER: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
-
-  CAMELOT_ROUTER: "0x1F721E2E82F6676FCE4eA07A5958cF098D339e18",
   CAMELOT_QUOTER: "0x0Fc73040b26E9bC8514fA028D998E73A254Fa76E",
 };
 
@@ -27,6 +25,7 @@ const ERC20_ABI = [
 ];
 
 const SIZES = ["0.001", "0.005", "0.01", "0.025", "0.05"];
+const UNISWAP_FEES = [500, 3000, 10000];
 const BPS = 10000n;
 
 async function requireCode(provider, address, label) {
@@ -50,7 +49,7 @@ async function quoteSafely(label, callback) {
     return amount;
   } catch (error) {
     console.log(
-      `    ${label}: unavailable (${error.shortMessage || error.message})`
+      `  ${label}: unavailable (${error.shortMessage || error.message})`
     );
     return null;
   }
@@ -90,9 +89,7 @@ async function main() {
     ["WETH token", ADDRESSES.WETH],
     ["USDC token", ADDRESSES.USDC],
     ["Aave V3 Pool", ADDRESSES.AAVE_POOL],
-    ["Uniswap router", ADDRESSES.UNISWAP_ROUTER],
     ["Uniswap Quoter V2", ADDRESSES.UNISWAP_QUOTER],
-    ["Camelot router", ADDRESSES.CAMELOT_ROUTER],
     ["Camelot Algebra Quoter", ADDRESSES.CAMELOT_QUOTER],
   ];
 
@@ -157,25 +154,56 @@ async function main() {
 
   for (const size of SIZES) {
     const amountIn = ethers.parseUnits(size, 18);
-
-    const premium =
-      (amountIn * premiumBps + 5000n) / BPS;
+    const premium = (amountIn * premiumBps + 5000n) / BPS;
 
     console.log(`\n========== ${size} WETH ==========`);
 
-    const uniswapOut = await quoteSafely(
-      "Uniswap WETH -> USDC",
-      () =>
-        quoteV3(
-          provider,
-          ADDRESSES.UNISWAP_QUOTER,
-          ADDRESSES.WETH,
-          ADDRESSES.USDC,
-          500,
-          amountIn,
-          blockTag
-        )
-    );
+    for (const fee of UNISWAP_FEES) {
+      const uniswapOut = await quoteSafely(
+        `Uniswap fee ${fee}: WETH -> USDC`,
+        () =>
+          quoteV3(
+            provider,
+            ADDRESSES.UNISWAP_QUOTER,
+            ADDRESSES.WETH,
+            ADDRESSES.USDC,
+            fee,
+            amountIn,
+            blockTag
+          )
+      );
+
+      if (uniswapOut !== null) {
+        console.log(
+          `  Uniswap ${fee}: ${showAmount(uniswapOut, 6)} USDC`
+        );
+
+        const returned = await quoteSafely(
+          `Camelot return after Uniswap ${fee}`,
+          () =>
+            quoteAlgebra(
+              provider,
+              ADDRESSES.CAMELOT_QUOTER,
+              ADDRESSES.USDC,
+              ADDRESSES.WETH,
+              uniswapOut,
+              blockTag
+            )
+        );
+
+        if (returned !== null) {
+          const edge = returned - amountIn - premium;
+          successfulRoutes++;
+
+          console.log(`  ROUTE: Uniswap ${fee} -> Camelot`);
+          console.log(`  Returned: ${showAmount(returned, 18)} WETH`);
+          console.log(`  Aave premium: ${showAmount(premium, 18)} WETH`);
+          console.log(
+            `  Surplus after premium, before gas: ${showAmount(edge, 18)} WETH`
+          );
+        }
+      }
+    }
 
     const camelotOut = await quoteSafely(
       "Camelot WETH -> USDC",
@@ -190,78 +218,43 @@ async function main() {
         )
     );
 
-    if (uniswapOut !== null) {
-      console.log(
-        `  Uniswap output: ${showAmount(uniswapOut, 6)} USDC`
-      );
-    }
-
     if (camelotOut !== null) {
       console.log(
         `  Camelot output: ${showAmount(camelotOut, 6)} USDC`
       );
-    }
 
-    if (uniswapOut !== null) {
-      const returned = await quoteSafely(
-        "Camelot USDC -> WETH",
-        () =>
-          quoteAlgebra(
-            provider,
-            ADDRESSES.CAMELOT_QUOTER,
-            ADDRESSES.USDC,
-            ADDRESSES.WETH,
-            uniswapOut,
-            blockTag
-          )
-      );
-
-      if (returned !== null) {
-        const edge = returned - amountIn - premium;
-        successfulRoutes++;
-
-        console.log("  ROUTE: Uniswap -> Camelot");
-        console.log(`  Returned: ${showAmount(returned, 18)} WETH`);
-        console.log(`  Aave premium: ${showAmount(premium, 18)} WETH`);
-        console.log(
-          `  Quoted surplus after premium, before gas: ${showAmount(edge, 18)} WETH`
+      for (const fee of UNISWAP_FEES) {
+        const returned = await quoteSafely(
+          `Uniswap ${fee} return after Camelot`,
+          () =>
+            quoteV3(
+              provider,
+              ADDRESSES.UNISWAP_QUOTER,
+              ADDRESSES.USDC,
+              ADDRESSES.WETH,
+              fee,
+              camelotOut,
+              blockTag
+            )
         );
-      }
-    }
 
-    if (camelotOut !== null) {
-      const returned = await quoteSafely(
-        "Uniswap USDC -> WETH",
-        () =>
-          quoteV3(
-            provider,
-            ADDRESSES.UNISWAP_QUOTER,
-            ADDRESSES.USDC,
-            ADDRESSES.WETH,
-            500,
-            camelotOut,
-            blockTag
-          )
-      );
+        if (returned !== null) {
+          const edge = returned - amountIn - premium;
+          successfulRoutes++;
 
-      if (returned !== null) {
-        const edge = returned - amountIn - premium;
-        successfulRoutes++;
-
-        console.log("  ROUTE: Camelot -> Uniswap");
-        console.log(`  Returned: ${showAmount(returned, 18)} WETH`);
-        console.log(`  Aave premium: ${showAmount(premium, 18)} WETH`);
-        console.log(
-          `  Quoted surplus after premium, before gas: ${showAmount(edge, 18)} WETH`
-        );
+          console.log(`  ROUTE: Camelot -> Uniswap ${fee}`);
+          console.log(`  Returned: ${showAmount(returned, 18)} WETH`);
+          console.log(`  Aave premium: ${showAmount(premium, 18)} WETH`);
+          console.log(
+            `  Surplus after premium, before gas: ${showAmount(edge, 18)} WETH`
+          );
+        }
       }
     }
   }
 
   console.log("\n========================================");
-  console.log(
-    `Completed. Successful round-trip quotes: ${successfulRoutes}`
-  );
+  console.log(`Successful round-trip quotes: ${successfulRoutes}`);
   console.log("Gas costs are NOT included.");
   console.log("Quotes are NOT guaranteed executable profits.");
   console.log("No wallet, signing, or transaction submission was used.");
