@@ -26,7 +26,10 @@ const ERC20_ABI = [
 
 const BPS = 10000n;
 const SLIPPAGE_BPS = 30n;
+
 const MAX_SIMULATIONS = 30;
+const QUOTE_CONCURRENCY = 10;
+const PROGRESS_INTERVAL = 250;
 
 const UNISWAP_FEES = [100, 500, 3000, 10000];
 
@@ -84,6 +87,53 @@ async function getTokenInfo(provider, token) {
   };
 }
 
+// Bounded concurrency prevents sequential RPC bottlenecks
+// without overwhelming the RPC provider.
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function runWorker() {
+    while (true) {
+      const index = nextIndex++;
+
+      if (index >= items.length) {
+        return;
+      }
+
+      results[index] = await worker(items[index], index);
+    }
+  }
+
+  const workers = Array.from(
+    { length: Math.min(limit, items.length) },
+    () => runWorker()
+  );
+
+  await Promise.all(workers);
+
+  return results;
+}
+
+function quoteCacheKey(
+  dex,
+  tokenIn,
+  tokenOut,
+  amountIn,
+  fee,
+  blockNumber
+) {
+  return [
+    dex.name,
+    dex.quoter.toLowerCase(),
+    tokenIn.toLowerCase(),
+    tokenOut.toLowerCase(),
+    amountIn.toString(),
+    fee ?? 0,
+    blockNumber,
+  ].join(":");
+}
+
 async function getActiveBorrowAssets(provider, aave) {
   const reserves = await aave.getReservesList();
 
@@ -117,6 +167,7 @@ async function getActiveBorrowAssets(provider, aave) {
       }
 
       const info = await getTokenInfo(provider, token);
+
       active.push(info);
 
       console.log("Aave reserve available:", info.symbol);
@@ -210,14 +261,53 @@ async function discoverRoutes(
   premiumBps
 ) {
   const candidates = [];
-  let quoteFailures = 0;
+  const quoteCache = new Map();
 
-  for (const borrowToken of borrowTokens) {
-    console.log(
-      "\nScanning borrowed asset:",
-      borrowToken.symbol
+  let quoteFailures = 0;
+  let completedQuotes = 0;
+
+  const startedAt = Date.now();
+
+  async function cachedQuote(
+    dex,
+    tokenIn,
+    tokenOut,
+    amountIn,
+    fee
+  ) {
+    const key = quoteCacheKey(
+      dex,
+      tokenIn,
+      tokenOut,
+      amountIn,
+      fee,
+      blockNumber
     );
 
+    if (!quoteCache.has(key)) {
+      const pending = quoteRoute(
+        provider,
+        dex,
+        tokenIn,
+        tokenOut,
+        amountIn,
+        fee,
+        blockNumber
+      ).catch(error => {
+        quoteCache.delete(key);
+        throw error;
+      });
+
+      quoteCache.set(key, pending);
+    }
+
+    return quoteCache.get(key);
+  }
+
+  // Build all first-leg tasks.
+  const firstLegTasks = [];
+
+  for (const borrowToken of borrowTokens) {
     for (const sizeText of borrowToken.sizes) {
       const amountIn = ethers.parseUnits(
         sizeText,
@@ -237,90 +327,191 @@ async function discoverRoutes(
           continue;
         }
 
-        for (const firstDex of DEXES) {
-          for (const firstFee of firstDex.fees) {
-            let intermediateOut;
-
-            try {
-              intermediateOut = await quoteRoute(
-                provider,
-                firstDex,
-                borrowToken.address,
-                intermediate.address,
-                amountIn,
-                firstFee,
-                blockNumber
-              );
-            } catch {
-              quoteFailures++;
-              continue;
-            }
-
-            if (intermediateOut <= 0n) {
-              continue;
-            }
-
-            for (const secondDex of DEXES) {
-              for (const secondFee of secondDex.fees) {
-                let finalOut;
-
-                try {
-                  finalOut = await quoteRoute(
-                    provider,
-                    secondDex,
-                    intermediate.address,
-                    borrowToken.address,
-                    intermediateOut,
-                    secondFee,
-                    blockNumber
-                  );
-                } catch {
-                  quoteFailures++;
-                  continue;
-                }
-
-                const surplus =
-                  finalOut - amountIn - premium;
-
-                if (surplus <= 0n) {
-                  continue;
-                }
-
-                candidates.push({
-                  borrowToken,
-                  intermediate,
-                  amountIn,
-                  sizeText,
-                  intermediateOut,
-                  finalOut,
-                  premium,
-                  surplus,
-                  profitBps: profitBps(
-                    amountIn,
-                    surplus
-                  ),
-                  first: {
-                    dex: firstDex,
-                    fee: firstFee,
-                  },
-                  second: {
-                    dex: secondDex,
-                    fee: secondFee,
-                  },
-                });
-              }
-            }
+        for (const dex of DEXES) {
+          for (const fee of dex.fees) {
+            firstLegTasks.push({
+              borrowToken,
+              sizeText,
+              amountIn,
+              premium,
+              intermediate,
+              dex,
+              fee,
+            });
           }
         }
       }
     }
   }
 
+  console.log("First-leg quotes:", firstLegTasks.length);
+
+  // First-leg quotes run concurrently.
+  const firstLegResults = await mapLimit(
+    firstLegTasks,
+    QUOTE_CONCURRENCY,
+    async task => {
+      try {
+        const intermediateOut = await cachedQuote(
+          task.dex,
+          task.borrowToken.address,
+          task.intermediate.address,
+          task.amountIn,
+          task.fee
+        );
+
+        return intermediateOut > 0n
+          ? { ...task, intermediateOut }
+          : null;
+      } catch {
+        quoteFailures++;
+        return null;
+      } finally {
+        completedQuotes++;
+
+        if (completedQuotes % PROGRESS_INTERVAL === 0) {
+          const elapsed = (
+            (Date.now() - startedAt) / 1000
+          ).toFixed(1);
+
+          console.log(
+            "First-leg progress:",
+            completedQuotes,
+            "/",
+            firstLegTasks.length,
+            "| elapsed:",
+            elapsed,
+            "s"
+          );
+        }
+      }
+    }
+  );
+
+  const validFirstLegs = firstLegResults.filter(Boolean);
+
+  // Build second-leg tasks only for successful first legs.
+  const secondLegTasks = [];
+
+  for (const first of validFirstLegs) {
+    for (const dex of DEXES) {
+      for (const fee of dex.fees) {
+        secondLegTasks.push({
+          first,
+          dex,
+          fee,
+        });
+      }
+    }
+  }
+
+  console.log("Valid first legs:", validFirstLegs.length);
+  console.log("Second-leg quotes:", secondLegTasks.length);
+
+  completedQuotes = 0;
+
+  // Second-leg quotes also run concurrently.
+  const secondLegResults = await mapLimit(
+    secondLegTasks,
+    QUOTE_CONCURRENCY,
+    async task => {
+      const { first, dex, fee } = task;
+
+      try {
+        const finalOut = await cachedQuote(
+          dex,
+          first.intermediate.address,
+          first.borrowToken.address,
+          first.intermediateOut,
+          fee
+        );
+
+        if (finalOut <= 0n) {
+          return null;
+        }
+
+        const surplus =
+          finalOut -
+          first.amountIn -
+          first.premium;
+
+        if (surplus <= 0n) {
+          return null;
+        }
+
+        return {
+          borrowToken: first.borrowToken,
+          intermediate: first.intermediate,
+          amountIn: first.amountIn,
+          sizeText: first.sizeText,
+          intermediateOut: first.intermediateOut,
+          finalOut,
+          premium: first.premium,
+          surplus,
+          profitBps: profitBps(
+            first.amountIn,
+            surplus
+          ),
+          first: {
+            dex: first.dex,
+            fee: first.fee,
+          },
+          second: {
+            dex,
+            fee,
+          },
+        };
+      } catch {
+        quoteFailures++;
+        return null;
+      } finally {
+        completedQuotes++;
+
+        if (completedQuotes % PROGRESS_INTERVAL === 0) {
+          const elapsed = (
+            (Date.now() - startedAt) / 1000
+          ).toFixed(1);
+
+          console.log(
+            "Second-leg progress:",
+            completedQuotes,
+            "/",
+            secondLegTasks.length,
+            "| elapsed:",
+            elapsed,
+            "s"
+          );
+        }
+      }
+    }
+  );
+
+  candidates.push(
+    ...secondLegResults.filter(Boolean)
+  );
+
   candidates.sort((a, b) => {
     if (a.profitBps > b.profitBps) return -1;
     if (a.profitBps < b.profitBps) return 1;
     return 0;
   });
+
+  const totalTasks =
+    firstLegTasks.length + secondLegTasks.length;
+
+  console.log("\nQUOTE EFFICIENCY");
+  console.log("------------------------------");
+  console.log("Unique quote requests:", quoteCache.size);
+  console.log(
+    "Cache reuse estimate:",
+    Math.max(0, totalTasks - quoteCache.size)
+  );
+  console.log("Quote failures:", quoteFailures);
+  console.log(
+    "Discovery elapsed:",
+    ((Date.now() - startedAt) / 1000).toFixed(1),
+    "seconds"
+  );
 
   return {
     candidates,
@@ -349,7 +540,6 @@ function describeCandidate(candidate) {
 
 async function simulateCandidate(
   executor,
-  owner,
   candidate,
   forkBlock
 ) {
@@ -385,6 +575,7 @@ async function main() {
   console.log("========================================");
 
   console.log("LOCAL FORK ONLY — no mainnet transaction.");
+  console.log("Quote concurrency:", QUOTE_CONCURRENCY);
 
   if (process.env.FORK_ARBITRUM !== "true") {
     throw new Error(
@@ -410,7 +601,9 @@ async function main() {
   const [owner] = await hre.ethers.getSigners();
 
   if (!owner) {
-    throw new Error("No local Hardhat signer available.");
+    throw new Error(
+      "No local Hardhat signer available."
+    );
   }
 
   const blockNumber = await provider.getBlockNumber();
@@ -490,7 +683,11 @@ async function main() {
   console.log(" QUOTE DISCOVERY RESULTS");
   console.log("========================================");
 
-  console.log("Positive-gross candidates:", candidates.length);
+  console.log(
+    "Positive-gross candidates:",
+    candidates.length
+  );
+
   console.log("Failed quotes:", quoteFailures);
 
   if (candidates.length === 0) {
@@ -527,6 +724,7 @@ async function main() {
   console.log(
     "\n========================================"
   );
+
   console.log(" FULL FORK SIMULATIONS");
   console.log("========================================");
 
@@ -544,7 +742,6 @@ async function main() {
     try {
       const result = await simulateCandidate(
         executor,
-        owner,
         candidate,
         forkBlock
       );
@@ -552,6 +749,7 @@ async function main() {
       passed.push(result);
 
       console.log("SIMULATION PASSED");
+
       console.log(
         "Estimated gas:",
         result.gasEstimate.toString()
