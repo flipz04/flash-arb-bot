@@ -4,6 +4,7 @@ const { quoteV3, quoteAlgebra } = require("./prices");
 
 const CHAIN_ID = 42161n;
 const BPS = 10000n;
+const CONCURRENCY = 6;
 
 const ADDRESSES = {
   WETH: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
@@ -85,6 +86,33 @@ function makeLegs() {
           : `${venue.name} ${fee} (${fee / 10000}%)`,
     }))
   );
+}
+
+// Run independent RPC requests with a fixed concurrency limit.
+async function mapWithLimit(items, limit, mapper) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const index = nextIndex++;
+
+      if (index >= items.length) {
+        return;
+      }
+
+      results[index] = await mapper(items[index], index);
+    }
+  }
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(limit, items.length) },
+      () => worker()
+    )
+  );
+
+  return results;
 }
 
 async function requireCode(provider, address, label) {
@@ -214,29 +242,45 @@ async function scanToken(
 
     console.log(`\n--- ${size} WETH ---`);
 
-    const firstLegQuotes = [];
+    // First-leg quotes run concurrently.
+    const firstResults = await mapWithLimit(
+      legs,
+      CONCURRENCY,
+      async (leg) => {
+        const amountOut = await safeQuote(
+          leg,
+          ADDRESSES.WETH,
+          token.address,
+          amountIn
+        );
 
-    for (const leg of legs) {
-      const amountOut = await safeQuote(
-        leg,
-        ADDRESSES.WETH,
-        token.address,
-        amountIn
-      );
-
-      if (amountOut !== null) {
-        firstLegQuotes.push({ leg, amountOut });
+        return amountOut === null
+          ? null
+          : { leg, amountOut };
       }
-    }
+    );
 
-    for (const first of firstLegQuotes) {
-      for (const secondLeg of legs) {
-        if (first.leg.name === secondLeg.name) {
-          continue;
-        }
+    const firstLegQuotes = firstResults.filter(Boolean);
 
-        stats.attemptedRoutes++;
+    // Build all valid cross-exchange round trips.
+    const routes = firstLegQuotes.flatMap((first) =>
+      legs
+        .filter(
+          (secondLeg) => first.leg.name !== secondLeg.name
+        )
+        .map((secondLeg) => ({
+          first,
+          secondLeg,
+        }))
+    );
 
+    stats.attemptedRoutes += routes.length;
+
+    // Second-leg quotes also run concurrently.
+    await mapWithLimit(
+      routes,
+      CONCURRENCY,
+      async ({ first, secondLeg }) => {
         const returned = await safeQuote(
           secondLeg,
           token.address,
@@ -245,7 +289,7 @@ async function scanToken(
         );
 
         if (returned === null) {
-          continue;
+          return;
         }
 
         stats.completedRoutes++;
@@ -270,7 +314,7 @@ async function scanToken(
           bestRoute = route;
         }
       }
-    }
+    );
   }
 
   if (bestRoute) {
@@ -298,6 +342,7 @@ async function main() {
   console.log("ARBITRUM MULTI-PAIR CROSS-DEX DISCOVERY");
   console.log("UNISWAP + PANCAKESWAP + SUSHISWAP + CAMELOT");
   console.log("PAIRS: WETH/USDC, WETH/USDT0, WETH/ARB");
+  console.log(`RPC CONCURRENCY: ${CONCURRENCY}`);
   console.log("READ ONLY - NO TRANSACTIONS");
   console.log("========================================");
 
