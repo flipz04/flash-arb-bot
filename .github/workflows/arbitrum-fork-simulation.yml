@@ -1,0 +1,53 @@
+name: Arbitrum Fork Simulation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile contracts
+        run: npm run compile
+
+      - name: Check Arbitrum RPC
+        env:
+          ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
+        run: |
+          node -e '
+          const { JsonRpcProvider } = require("ethers");
+          async function main() {
+            if (!process.env.ARBITRUM_RPC_URL) {
+              throw new Error("Missing ARBITRUM_RPC_URL secret");
+            }
+            const provider = new JsonRpcProvider(process.env.ARBITRUM_RPC_URL);
+            const network = await provider.getNetwork();
+            if (network.chainId !== 42161n) {
+              throw new Error(`Wrong chain: ${network.chainId}`);
+            }
+            console.log("Arbitrum mainnet RPC verified.");
+            console.log("Block:", await provider.getBlockNumber());
+            console.log("This workflow has not submitted any transactions.");
+          }
+          main().catch(e => {
+            console.error(e);
+            process.exit(1);
+          });
+          '
