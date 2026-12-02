@@ -33,7 +33,10 @@ function cachedContract(provider, address, abi, type) {
   const key = `${type}:${address.toLowerCase()}`;
 
   if (!cache.has(key)) {
-    cache.set(key, new ethers.Contract(address, abi, provider));
+    cache.set(
+      key,
+      new ethers.Contract(address, abi, provider)
+    );
   }
 
   return cache.get(key);
@@ -145,6 +148,32 @@ async function quoteOne(provider, request, blockTag) {
   }
 }
 
+async function mapWithLimit(items, limit, mapper) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const index = nextIndex++;
+
+      if (index >= items.length) {
+        return;
+      }
+
+      results[index] = await mapper(items[index], index);
+    }
+  }
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(limit, items.length) },
+      () => worker()
+    )
+  );
+
+  return results;
+}
+
 async function quoteMany(
   provider,
   requests,
@@ -153,6 +182,10 @@ async function quoteMany(
 ) {
   if (!Array.isArray(requests)) {
     throw new Error("quoteMany expects an array of requests.");
+  }
+
+  if (!Number.isInteger(batchSize) || batchSize < 1) {
+    throw new Error("batchSize must be a positive integer.");
   }
 
   if (requests.length === 0) {
@@ -208,12 +241,15 @@ async function quoteMany(
         }
       }
     } catch (batchError) {
-      // If Multicall itself fails, preserve coverage by
-      // retrying each quote individually.
-      const fallbackResults = await Promise.all(
-        batch.map(request =>
-          quoteOne(provider, request, blockTag)
-        )
+      console.warn(
+        "Multicall failed; using bounded individual quote fallback:",
+        batchError.shortMessage || batchError.message
+      );
+
+      const fallbackResults = await mapWithLimit(
+        batch,
+        6,
+        (request) => quoteOne(provider, request, blockTag)
       );
 
       for (let i = 0; i < fallbackResults.length; i++) {
