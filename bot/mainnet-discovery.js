@@ -1,3 +1,4 @@
+
 const { ethers } = require("ethers");
 const { quoteV3, quoteAlgebra } = require("./prices");
 
@@ -144,7 +145,6 @@ async function safeQuote(
   try {
     let amountOut;
 
-    // These argument orders match bot/prices.js exactly.
     if (venue.type === "ALGEBRA") {
       amountOut = await quoteAlgebra(
         provider,
@@ -314,6 +314,24 @@ async function scanToken({
           positiveRoutes.push(result);
         }
       }
+    );
+  }
+
+  // Print every route that is positive after the Aave premium.
+  positiveRoutes.sort((a, b) =>
+    a.surplus > b.surplus ? -1 :
+    a.surplus < b.surplus ? 1 : 0
+  );
+
+  console.log(
+    `\nPositive routes for ${token.symbol}: ${positiveRoutes.length}`
+  );
+
+  for (const route of positiveRoutes) {
+    console.log(
+      `${route.size} WETH | ` +
+      `${route.firstDex} -> ${route.secondDex} | ` +
+      `surplus: ${route.surplusWeth} WETH`
     );
   }
 
