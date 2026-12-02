@@ -59,7 +59,20 @@ const VENUES = [
   },
 ];
 
-const SIZES = ["0.001", "0.005", "0.01", "0.025", "0.05"];
+// Expanded trade-size sweep.
+const SIZES = [
+  "0.00025",
+  "0.0005",
+  "0.001",
+  "0.0025",
+  "0.005",
+  "0.01",
+  "0.025",
+  "0.05",
+  "0.075",
+  "0.1",
+  "0.25",
+];
 
 const ERC20_ABI = [
   "function symbol() view returns (string)",
@@ -317,7 +330,6 @@ async function scanToken({
     );
   }
 
-  // Print every route that is positive after the Aave premium.
   positiveRoutes.sort((a, b) =>
     a.surplus > b.surplus ? -1 :
     a.surplus < b.surplus ? 1 : 0
