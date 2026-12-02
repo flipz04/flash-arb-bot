@@ -6,90 +6,72 @@ const CHAIN_ID = 42161n;
 const BPS = 10000n;
 const CONCURRENCY = 6;
 
-const ADDRESSES = {
-  WETH: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-  AAVE_POOL: "0x794a61358d6845594f94dc1db02a252b5b4814ad",
-  UNISWAP_QUOTER: "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
-  PANCAKE_QUOTER: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
-  SUSHI_QUOTER: "0x0524E833cCD057e4d7A296e3aaAb9f7675964Ce1",
-  CAMELOT_QUOTER: "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
-};
-
-const TOKENS = [
-  {
-    name: "USDC",
-    address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
-    expectedSymbol: "USDC",
-    decimals: 6,
-  },
-  {
-    name: "USDT0",
-    address: "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
-    expectedSymbol: "USD₮0",
-    decimals: 6,
-  },
-  {
-    name: "ARB",
-    address: "0x912ce59144191c1204e64559fe8253a0e49e6548",
-    expectedSymbol: "ARB",
+const TOKENS = {
+  WETH: {
+    address: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+    symbol: "WETH",
     decimals: 18,
   },
+  USDC: {
+    address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+    symbol: "USDC",
+    decimals: 6,
+  },
+  USDT0: {
+    address: "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+    symbol: "USD₮0",
+    decimals: 6,
+  },
+  ARB: {
+    address: "0x912ce59144191c1204e64559fe8253a0e49e6548",
+    symbol: "ARB",
+    decimals: 18,
+  },
+};
+
+const AAVE_POOL =
+  "0x794a61358d6845594f94dc1db02a252b5b4814ad";
+
+const VENUES = [
+  {
+    name: "Uniswap V3",
+    type: "V3",
+    quoter: "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
+    fees: [100, 500, 3000, 10000],
+  },
+  {
+    name: "PancakeSwap V3",
+    type: "V3",
+    quoter: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
+    fees: [100, 500, 3000, 10000],
+  },
+  {
+    name: "SushiSwap V3",
+    type: "V3",
+    quoter: "0x0524E833cCD057e4d7A296e3aaAb9f7675964Ce1",
+    fees: [100, 500, 3000, 10000],
+  },
+  {
+    name: "Camelot Algebra",
+    type: "ALGEBRA",
+    quoter: "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
+    fees: [null],
+  },
 ];
 
-const AAVE_ABI = [
-  "function FLASHLOAN_PREMIUM_TOTAL() view returns (uint128)",
-  "function getReservesList() view returns (address[])",
-];
+const SIZES = ["0.001", "0.005", "0.01", "0.025", "0.05"];
 
 const ERC20_ABI = [
   "function symbol() view returns (string)",
   "function decimals() view returns (uint8)",
 ];
 
-const SIZES = ["0.001", "0.005", "0.01", "0.025", "0.05"];
-
-const VENUES = [
-  {
-    name: "Uniswap V3",
-    type: "V3",
-    quoter: ADDRESSES.UNISWAP_QUOTER,
-    fees: [500, 3000, 10000],
-  },
-  {
-    name: "PancakeSwap V3",
-    type: "V3",
-    quoter: ADDRESSES.PANCAKE_QUOTER,
-    fees: [100, 500, 2500, 10000],
-  },
-  {
-    name: "SushiSwap V3",
-    type: "V3",
-    quoter: ADDRESSES.SUSHI_QUOTER,
-    fees: [100, 500, 3000, 10000],
-  },
-  {
-    name: "Camelot Algebra",
-    type: "ALGEBRA",
-    quoter: ADDRESSES.CAMELOT_QUOTER,
-    fees: [null],
-  },
+const AAVE_ABI = [
+  "function FLASHLOAN_PREMIUM_TOTAL() view returns (uint128)",
+  "function getReserveData(address asset) view returns (tuple(uint256 configuration,uint128 liquidityIndex,uint128 currentLiquidityRate,uint128 variableBorrowIndex,uint128 currentVariableBorrowRate,uint128 lastUpdateTimestamp,uint16 id,address aTokenAddress,address stableDebtTokenAddress,address variableDebtTokenAddress,address interestRateStrategyAddress,uint128 accruedToTreasury,uint128 unbacked,uint128 isolationModeTotalDebt))",
 ];
 
-function makeLegs() {
-  return VENUES.flatMap((venue) =>
-    venue.fees.map((fee) => ({
-      ...venue,
-      fee,
-      label:
-        fee === null
-          ? venue.name
-          : `${venue.name} ${fee} (${fee / 10000}%)`,
-    }))
-  );
-}
-
-// Run independent RPC requests with a fixed concurrency limit.
-async function mapWithLimit(items, limit, mapper) {
+function mapWithLimit(items, limit, mapper) {
   const results = new Array(items.length);
   let nextIndex = 0;
 
@@ -97,70 +79,32 @@ async function mapWithLimit(items, limit, mapper) {
     while (true) {
       const index = nextIndex++;
 
-      if (index >= items.length) {
-        return;
-      }
+      if (index >= items.length) return;
 
       results[index] = await mapper(items[index], index);
     }
   }
 
-  await Promise.all(
-    Array.from(
-      { length: Math.min(limit, items.length) },
-      () => worker()
-    )
+  const workers = Array.from(
+    { length: Math.min(limit, items.length) },
+    () => worker()
   );
 
-  return results;
+  return Promise.all(workers).then(() => results);
 }
 
 async function requireCode(provider, address, label) {
   const code = await provider.getCode(address);
 
   if (!code || code === "0x") {
-    throw new Error(`${label} has no contract code: ${address}`);
+    throw new Error(`${label} has no contract code at ${address}`);
   }
 
-  console.log(`Verified ${label}: ${address}`);
-}
-
-async function quoteLeg(
-  provider,
-  leg,
-  tokenIn,
-  tokenOut,
-  amountIn,
-  blockTag
-) {
-  if (leg.type === "V3") {
-    return quoteV3(
-      provider,
-      leg.quoter,
-      tokenIn,
-      tokenOut,
-      leg.fee,
-      amountIn,
-      blockTag
-    );
-  }
-
-  return quoteAlgebra(
-    provider,
-    leg.quoter,
-    tokenIn,
-    tokenOut,
-    amountIn,
-    blockTag
-  );
-}
-
-function format(amount, decimals) {
-  return ethers.formatUnits(amount, decimals);
+  console.log(`  Code verified: ${label}`);
 }
 
 async function verifyToken(provider, token) {
-  await requireCode(provider, token.address, `${token.name} token`);
+  await requireCode(provider, token.address, token.symbol);
 
   const contract = new ethers.Contract(
     token.address,
@@ -173,345 +117,360 @@ async function verifyToken(provider, token) {
     contract.decimals(),
   ]);
 
-  if (
-    symbol !== token.expectedSymbol ||
-    Number(decimals) !== token.decimals
-  ) {
+  if (symbol !== token.symbol) {
     throw new Error(
-      `${token.name} verification failed. ` +
-      `Expected ${token.expectedSymbol}/${token.decimals}, ` +
-      `received ${symbol}/${decimals}.`
+      `${token.symbol} symbol mismatch: ${symbol}`
+    );
+  }
+
+  if (Number(decimals) !== token.decimals) {
+    throw new Error(
+      `${token.symbol} decimals mismatch: ${decimals}`
     );
   }
 
   console.log(
-    `Verified token metadata: ${symbol}, ${decimals} decimals`
+    `  Token verified: ${symbol}, ${decimals} decimals`
   );
 }
 
-async function scanToken(
+async function verifyVenue(provider, venue) {
+  await requireCode(
+    provider,
+    venue.quoter,
+    `${venue.name} quoter`
+  );
+}
+
+async function safeQuote(
   provider,
-  token,
-  legs,
+  venue,
+  tokenIn,
+  tokenOut,
+  amountIn,
+  fee,
   blockTag,
-  premiumBps,
   stats
 ) {
-  console.log("\n========================================");
-  console.log(`SCANNING WETH/${token.name}`);
-  console.log("========================================");
+  try {
+    let amountOut;
 
-  let bestRoute = null;
-  const positiveRoutes = [];
-
-  async function safeQuote(leg, tokenIn, tokenOut, amountIn) {
-    try {
-      const result = await quoteLeg(
+    if (venue.type === "ALGEBRA") {
+      amountOut = await quoteAlgebra(
         provider,
-        leg,
+        {
+          quoter: venue.quoter,
+        },
         tokenIn,
         tokenOut,
         amountIn,
         blockTag
       );
+    } else {
+      amountOut = await quoteV3(
+        provider,
+        {
+          quoter: venue.quoter,
+          fee,
+        },
+        tokenIn,
+        tokenOut,
+        amountIn,
+        blockTag
+      );
+    }
 
-      if (result <= 0n) {
-        throw new Error("Quote returned zero.");
-      }
+    if (amountOut <= 0n) {
+      throw new Error("Quote returned zero");
+    }
 
-      return result;
-    } catch (error) {
-      stats.failedQuotes++;
+    return amountOut;
+  } catch (error) {
+    stats.failedQuotes++;
 
-      if (stats.errors.length < 15) {
-        stats.errors.push(
-          `${token.name} | ${leg.label}: ${
-            error.shortMessage || error.reason || error.message
-          }`
-        );
-      }
+    if (stats.failedQuotes <= 15) {
+      console.log(
+        `  Quote unavailable: ${venue.name} ${fee ?? "Algebra"} - ${
+          error.shortMessage || error.message
+        }`
+      );
+    }
 
-      return null;
+    return null;
+  }
+}
+
+function buildLegs() {
+  const legs = [];
+
+  for (const venue of VENUES) {
+    for (const fee of venue.fees) {
+      legs.push({ venue, fee });
     }
   }
 
-  for (const size of SIZES) {
-    const amountIn = ethers.parseUnits(size, 18);
-    const premium =
-      (amountIn * premiumBps + BPS - 1n) / BPS;
+  return legs;
+}
 
-    console.log(`\n--- ${size} WETH ---`);
+async function scanToken({
+  provider,
+  token,
+  blockTag,
+  premiumBps,
+  stats,
+}) {
+  console.log(`\n========== WETH/${token.symbol} ==========`);
 
-    // First-leg quotes run concurrently.
+  let bestRoute = null;
+  const positiveRoutes = [];
+
+  const sizes = SIZES.map((size) => ({
+    text: size,
+    value: ethers.parseEther(size),
+  }));
+
+  const legs = buildLegs();
+
+  for (const size of sizes) {
+    const routes = [];
+
+    stats.firstLegQuoteAttempts += legs.length;
+
     const firstResults = await mapWithLimit(
       legs,
       CONCURRENCY,
       async (leg) => {
         const amountOut = await safeQuote(
-          leg,
-          ADDRESSES.WETH,
+          provider,
+          leg.venue,
+          TOKENS.WETH.address,
           token.address,
-          amountIn
+          size.value,
+          leg.fee,
+          blockTag,
+          stats
         );
 
-        return amountOut === null
-          ? null
-          : { leg, amountOut };
+        if (!amountOut) return null;
+
+        return {
+          leg,
+          amountOut,
+        };
       }
     );
 
-    const firstLegQuotes = firstResults.filter(Boolean);
+    for (const result of firstResults.filter(Boolean)) {
+      for (const secondLeg of legs) {
+        if (secondLeg.venue.name === result.leg.venue.name) {
+          continue;
+        }
 
-    // Build all valid cross-exchange round trips.
-    const routes = firstLegQuotes.flatMap((first) =>
-      legs
-        .filter(
-          (secondLeg) => first.leg.name !== secondLeg.name
-        )
-        .map((secondLeg) => ({
-          first,
+        routes.push({
+          firstLeg: result.leg,
           secondLeg,
-        }))
-    );
+          intermediateAmount: result.amountOut,
+          size,
+        });
+      }
+    }
 
-    stats.attemptedRoutes += routes.length;
+    stats.secondLegQuoteAttempts += routes.length;
 
-    // Second-leg quotes also run concurrently.
     await mapWithLimit(
       routes,
       CONCURRENCY,
-      async ({ first, secondLeg }) => {
-        const returned = await safeQuote(
-          secondLeg,
+      async (route) => {
+        const finalAmount = await safeQuote(
+          provider,
+          route.secondLeg.venue,
           token.address,
-          ADDRESSES.WETH,
-          first.amountOut
+          TOKENS.WETH.address,
+          route.intermediateAmount,
+          route.secondLeg.fee,
+          blockTag,
+          stats
         );
 
-        if (returned === null) {
-          return;
-        }
+        if (!finalAmount) return;
 
-        stats.completedRoutes++;
+        const premium =
+          (route.size.value * premiumBps) / BPS;
 
-        const edge = returned - amountIn - premium;
+        const surplus = finalAmount -
+          route.size.value -
+          premium;
 
-        const route = {
-          token: token.name,
-          size,
-          name: `${first.leg.label} -> ${secondLeg.label}`,
-          returned,
-          premium,
-          edge,
+        const result = {
+          pair: token.symbol,
+          size: route.size.text,
+          firstDex: route.firstLeg.venue.name,
+          firstFee: route.firstLeg.fee,
+          secondDex: route.secondLeg.venue.name,
+          secondFee: route.secondLeg.fee,
+          returnedWeth: ethers.formatEther(finalAmount),
+          premiumWeth: ethers.formatEther(premium),
+          surplusWeth: ethers.formatEther(surplus),
+          surplus,
         };
 
-        if (edge > 0n) {
-          positiveRoutes.push(route);
-          stats.positiveRoutes++;
+        if (!bestRoute || surplus > bestRoute.surplus) {
+          bestRoute = result;
         }
 
-        if (bestRoute === null || edge > bestRoute.edge) {
-          bestRoute = route;
+        if (surplus > 0n) {
+          positiveRoutes.push(result);
         }
       }
     );
   }
 
+  console.log(`\nBest ${token.symbol} route:`);
+
   if (bestRoute) {
-    console.log(`\nBEST WETH/${token.name} ROUTE`);
-    console.log(`Size: ${bestRoute.size} WETH`);
-    console.log(`Route: ${bestRoute.name}`);
-    console.log(`Returned: ${format(bestRoute.returned, 18)} WETH`);
-    console.log(`Aave premium: ${format(bestRoute.premium, 18)} WETH`);
     console.log(
-      `Surplus before gas: ${format(bestRoute.edge, 18)} WETH`
+      `${bestRoute.firstDex} -> ${bestRoute.secondDex}`
     );
+    console.log(`Size: ${bestRoute.size} WETH`);
+    console.log(`Returned: ${bestRoute.returnedWeth} WETH`);
+    console.log(`Aave premium: ${bestRoute.premiumWeth} WETH`);
+    console.log(`Surplus before gas: ${bestRoute.surplusWeth} WETH`);
   } else {
-    console.log(`No completed round trips for WETH/${token.name}.`);
+    console.log("No completed round trips.");
   }
 
-  return { bestRoute, positiveRoutes };
+  stats.positiveRoutes += positiveRoutes.length;
+
+  return bestRoute;
 }
 
 async function main() {
-  const rpcUrl =
-    process.env.ARBITRUM_RPC_URL ||
-    "https://arb1.arbitrum.io/rpc";
+  const startedAt = Date.now();
 
-  console.log("========================================");
-  console.log("ARBITRUM MULTI-PAIR CROSS-DEX DISCOVERY");
-  console.log("UNISWAP + PANCAKESWAP + SUSHISWAP + CAMELOT");
-  console.log("PAIRS: WETH/USDC, WETH/USDT0, WETH/ARB");
-  console.log(`RPC CONCURRENCY: ${CONCURRENCY}`);
-  console.log("READ ONLY - NO TRANSACTIONS");
-  console.log("========================================");
+  console.log("========== MAINNET DISCOVERY ==========");
+  console.log(`RPC concurrency: ${CONCURRENCY}`);
+  console.log("Mode: READ-ONLY");
+  console.log("No wallet, signing, or transaction submission.");
 
-  console.log(
-    `RPC: ${
-      process.env.ARBITRUM_RPC_URL
-        ? "custom environment URL"
-        : "official public Arbitrum One endpoint"
-    }`
-  );
+  const rpcUrl = process.env.ARBITRUM_RPC_URL;
+
+  if (!rpcUrl) {
+    throw new Error("Missing ARBITRUM_RPC_URL");
+  }
 
   const provider = new ethers.JsonRpcProvider(rpcUrl);
+
   const network = await provider.getNetwork();
 
   if (network.chainId !== CHAIN_ID) {
     throw new Error(
-      `Wrong network. Expected 42161, received ${network.chainId}.`
+      `Wrong network. Expected ${CHAIN_ID}, received ${network.chainId}`
     );
   }
 
   const blockTag = await provider.getBlockNumber();
 
-  console.log("Connected to Arbitrum One.");
-  console.log(`Comparison block: ${blockTag}`);
+  console.log(`Arbitrum block: ${blockTag}`);
 
-  const contracts = [
-    ["WETH token", ADDRESSES.WETH],
-    ["Aave V3 Pool", ADDRESSES.AAVE_POOL],
-    ["Uniswap V3 Quoter", ADDRESSES.UNISWAP_QUOTER],
-    ["PancakeSwap V3 Quoter", ADDRESSES.PANCAKE_QUOTER],
-    ["SushiSwap V3 Quoter", ADDRESSES.SUSHI_QUOTER],
-    ["Camelot Algebra Quoter", ADDRESSES.CAMELOT_QUOTER],
-  ];
+  const stats = {
+    firstLegQuoteAttempts: 0,
+    secondLegQuoteAttempts: 0,
+    failedQuotes: 0,
+    positiveRoutes: 0,
+  };
 
-  for (const [label, address] of contracts) {
-    await requireCode(provider, address, label);
-  }
+  console.log("\n========== VERIFYING TOKENS ==========");
 
-  const weth = new ethers.Contract(
-    ADDRESSES.WETH,
-    ERC20_ABI,
-    provider
+  await Promise.all(
+    Object.values(TOKENS).map((token) =>
+      verifyToken(provider, token)
+    )
   );
 
-  const [wethSymbol, wethDecimals] = await Promise.all([
-    weth.symbol(),
-    weth.decimals(),
-  ]);
+  console.log("\n========== VERIFYING VENUES ==========");
 
-  if (wethSymbol !== "WETH" || Number(wethDecimals) !== 18) {
-    throw new Error("WETH identity or decimals verification failed.");
-  }
+  await Promise.all(
+    VENUES.map((venue) =>
+      verifyVenue(provider, venue)
+    )
+  );
 
-  console.log(`Verified borrowed asset: ${wethSymbol}`);
+  console.log("\n========== VERIFYING AAVE ==========");
 
-  for (const token of TOKENS) {
-    await verifyToken(provider, token);
-  }
+  await requireCode(provider, AAVE_POOL, "Aave V3 Pool");
 
   const aave = new ethers.Contract(
-    ADDRESSES.AAVE_POOL,
+    AAVE_POOL,
     AAVE_ABI,
     provider
   );
 
-  const [premiumBps, reserves] = await Promise.all([
-    aave.FLASHLOAN_PREMIUM_TOTAL({ blockTag }),
-    aave.getReservesList({ blockTag }),
-  ]);
+  const premiumBps =
+    await aave.FLASHLOAN_PREMIUM_TOTAL();
 
-  const wethListed = reserves.some(
-    (address) =>
-      address.toLowerCase() === ADDRESSES.WETH.toLowerCase()
-  );
+  console.log(`Aave premium: ${premiumBps} bps`);
 
-  if (!wethListed) {
-    throw new Error("WETH is not listed in Aave's reserve list.");
-  }
+  console.log("\n========== SCANNING ==========");
 
-  console.log(`Aave flash-loan premium: ${premiumBps} bps`);
+  const results = [];
 
-  const legs = makeLegs();
-
-  const stats = {
-    attemptedRoutes: 0,
-    completedRoutes: 0,
-    failedQuotes: 0,
-    positiveRoutes: 0,
-    errors: [],
-  };
-
-  const pairResults = [];
-
-  for (const token of TOKENS) {
-    const result = await scanToken(
+  for (const token of [
+    TOKENS.USDC,
+    TOKENS.USDT0,
+    TOKENS.ARB,
+  ]) {
+    const result = await scanToken({
       provider,
       token,
-      legs,
       blockTag,
       premiumBps,
-      stats
-    );
-
-    pairResults.push({
-      token: token.name,
-      ...result,
+      stats,
     });
+
+    results.push(result);
   }
 
-  console.log("\n========================================");
-  console.log("DISCOVERY RESULTS");
-  console.log("========================================");
+  console.log("\n========== FINAL RESULTS ==========");
 
-  console.log(`Comparison block: ${blockTag}`);
-  console.log(`Trading pairs scanned: ${TOKENS.length}`);
-  console.log(`Routes attempted: ${stats.attemptedRoutes}`);
-  console.log(`Completed round trips: ${stats.completedRoutes}`);
-  console.log(`Failed individual quotes: ${stats.failedQuotes}`);
-  console.log(`Positive after Aave premium: ${stats.positiveRoutes}`);
+  console.log(
+    `First-leg quote attempts: ${stats.firstLegQuoteAttempts}`
+  );
 
-  console.log("\nPAIR SUMMARY");
+  console.log(
+    `Second-leg quote attempts: ${stats.secondLegQuoteAttempts}`
+  );
 
-  for (const result of pairResults) {
-    if (!result.bestRoute) {
-      console.log(`${result.token}: no completed routes`);
-      continue;
-    }
+  console.log(
+    `Completed round trips: ${
+      stats.secondLegQuoteAttempts - stats.failedQuotes
+    }`
+  );
 
+  console.log(`Failed quote calls: ${stats.failedQuotes}`);
+
+  console.log(
+    `Positive after Aave premium: ${stats.positiveRoutes}`
+  );
+
+  console.log(
+    `Scan duration: ${((Date.now() - startedAt) / 1000).toFixed(1)} seconds`
+  );
+
+  console.log("\nBest routes:");
+
+  for (const result of results.filter(Boolean)) {
     console.log(
-      `${result.token}: best surplus ` +
-      `${format(result.bestRoute.edge, 18)} WETH before gas`
+      `${result.pair}: ${result.surplusWeth} WETH`
     );
   }
 
-  const allPositive = pairResults
-    .flatMap((result) => result.positiveRoutes)
-    .sort((a, b) =>
-      a.edge > b.edge ? -1 : a.edge < b.edge ? 1 : 0
-    );
-
-  if (allPositive.length > 0) {
-    console.log("\nTOP POSITIVE ROUTES");
-
-    for (const route of allPositive.slice(0, 10)) {
-      console.log(
-        `${route.token} | ${route.size} WETH | ${route.name} | ` +
-        `${format(route.edge, 18)} WETH before gas`
-      );
-    }
-  } else {
-    console.log("\nNo routes cleared the Aave premium.");
-  }
-
-  if (stats.errors.length > 0) {
-    console.log("\nSAMPLE QUOTE ERRORS");
-
-    for (const error of stats.errors) {
-      console.log(`- ${error}`);
-    }
-  }
-
-  console.log("\n========================================");
-  console.log("Gas costs are NOT included.");
-  console.log("Positive surplus is NOT guaranteed profit.");
-  console.log("No wallet, signing, or transaction submission.");
-  console.log("========================================");
+  console.log("\nGas is not included in these results.");
+  console.log("All results are read-only quotes at one block.");
 }
 
-main().catch((error) => {
-  console.error("Discovery failed:", error.stack || error);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch((error) => {
+    console.error("Discovery failed:", error);
+    process.exit(1);
+  });
