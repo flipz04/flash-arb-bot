@@ -1,4 +1,3 @@
-
 require("@nomicfoundation/hardhat-toolbox");
 require("dotenv").config();
 
@@ -17,9 +16,7 @@ const hardhatNetwork = {
 
 if (FORK_ARBITRUM === "true") {
   if (!ARBITRUM_RPC_URL) {
-    throw new Error(
-      "FORK_ARBITRUM=true requires ARBITRUM_RPC_URL"
-    );
+    throw new Error("FORK_ARBITRUM=true requires ARBITRUM_RPC_URL");
   }
 
   hardhatNetwork.forking = {
