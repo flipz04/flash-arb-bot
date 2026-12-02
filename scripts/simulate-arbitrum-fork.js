@@ -64,10 +64,6 @@ function minimumOut(amount) {
   return amount * (BPS - SLIPPAGE_BPS) / BPS;
 }
 
-function isZeroAddress(address) {
-  return address.toLowerCase() === ethers.ZeroAddress;
-}
-
 async function getTokenInfo(provider, token) {
   const contract = new ethers.Contract(
     token.address,
@@ -590,6 +586,10 @@ async function main() {
   }
 
   const provider = hre.ethers.provider;
+
+  // Work around Hardhat's fork hardfork-history issue.
+  await provider.send("hardhat_mine", ["0x1"]);
+
   const network = await provider.getNetwork();
 
   if (network.chainId !== 42161n) {
