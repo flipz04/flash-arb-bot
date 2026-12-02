@@ -1,4 +1,3 @@
-
 const { ethers } = require("ethers");
 const { quoteV3, quoteAlgebra } = require("./prices");
 
@@ -11,6 +10,7 @@ const ADDRESSES = {
   AAVE_POOL: "0x794a61358d6845594f94dc1db02a252b5b4814ad",
   UNISWAP_QUOTER: "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
   PANCAKE_QUOTER: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
+  SUSHI_QUOTER: "0x0524E833cCD057e4d7A296e3aaAb9f7675964Ce1",
   CAMELOT_QUOTER: "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
 };
 
@@ -38,6 +38,12 @@ const VENUES = [
     type: "V3",
     quoter: ADDRESSES.PANCAKE_QUOTER,
     fees: [100, 500, 2500, 10000],
+  },
+  {
+    name: "SushiSwap V3",
+    type: "V3",
+    quoter: ADDRESSES.SUSHI_QUOTER,
+    fees: [100, 500, 3000, 10000],
   },
   {
     name: "Camelot Algebra",
@@ -111,7 +117,7 @@ async function main() {
 
   console.log("========================================");
   console.log("ARBITRUM ONE CROSS-DEX DISCOVERY");
-  console.log("UNISWAP + PANCAKESWAP + CAMELOT");
+  console.log("UNISWAP + PANCAKESWAP + SUSHISWAP + CAMELOT");
   console.log("READ ONLY - NO TRANSACTIONS");
   console.log("========================================");
 
@@ -143,6 +149,7 @@ async function main() {
     ["Aave V3 Pool", ADDRESSES.AAVE_POOL],
     ["Uniswap V3 Quoter", ADDRESSES.UNISWAP_QUOTER],
     ["PancakeSwap V3 Quoter", ADDRESSES.PANCAKE_QUOTER],
+    ["SushiSwap V3 Quoter", ADDRESSES.SUSHI_QUOTER],
     ["Camelot Algebra Quoter", ADDRESSES.CAMELOT_QUOTER],
   ];
 
