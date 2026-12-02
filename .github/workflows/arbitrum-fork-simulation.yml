@@ -44,10 +44,15 @@ jobs:
             }
             console.log("Arbitrum mainnet RPC verified.");
             console.log("Block:", await provider.getBlockNumber());
-            console.log("This workflow has not submitted any transactions.");
           }
           main().catch(e => {
             console.error(e);
             process.exit(1);
           });
           '
+
+      - name: Run local Arbitrum fork simulation
+        env:
+          ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
+          FORK_ARBITRUM: "true"
+        run: npm run simulate:fork
