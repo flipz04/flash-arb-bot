@@ -1,4 +1,3 @@
-
 const hre = require("hardhat");
 const { ethers } = require("ethers");
 const { quoteV3, quoteAlgebra } = require("../bot/prices");
@@ -14,11 +13,22 @@ const ADDRESSES = {
   uniswapRouter: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
 };
 
+const NODE_INTERFACE =
+  "0x00000000000000000000000000000000000000C8";
+
+const NODE_INTERFACE_ABI = [
+  "function gasEstimateL1Component(address to, bool contractCreation, bytes data) payable returns (uint64 gasEstimateForL1, uint256 baseFee, uint256 l1BaseFeeEstimate)",
+];
+
 const SIZES = ["0.00025"];
 const V3_FEES = [100, 500, 3000, 10000];
 
 const SLIPPAGE_BPS = 50n;
 const BPS_DENOMINATOR = 10000n;
+
+// Estimation buffers: 20% for L2 execution, 10% for L1 posting.
+const L2_GAS_BUFFER_BPS = 2000n;
+const L1_GAS_BUFFER_BPS = 1000n;
 
 const AAVE_ABI = [
   "function FLASHLOAN_PREMIUM_TOTAL() view returns (uint128)",
@@ -34,10 +44,109 @@ function describeError(error) {
   );
 }
 
+function applyBuffer(value, bufferBps) {
+  return (
+    value * (BPS_DENOMINATOR + bufferBps) +
+    BPS_DENOMINATOR - 1n
+  ) / BPS_DENOMINATOR;
+}
+
 function minimumAfterSlippage(amountOut) {
   return (
     amountOut * (BPS_DENOMINATOR - SLIPPAGE_BPS)
   ) / BPS_DENOMINATOR;
+}
+
+function buildParams(best, forkBlock) {
+  return {
+    leg1: {
+      kind: 2,
+      router: ADDRESSES.camelotRouter,
+      tokenOut: ADDRESSES.arb,
+      v3Fee: 0,
+      minAmountOut: minimumAfterSlippage(best.intermediateOut),
+    },
+
+    leg2: {
+      kind: 1,
+      router: ADDRESSES.uniswapRouter,
+      tokenOut: ADDRESSES.weth,
+      v3Fee: best.fee,
+      minAmountOut: minimumAfterSlippage(best.finalOut),
+    },
+
+    minProfit: 0n,
+    deadline: BigInt(forkBlock.timestamp + 3600),
+  };
+}
+
+async function estimateL1Component({
+  mainnetProvider,
+  executorAddress,
+  ownerAddress,
+  calldata,
+}) {
+  const nodeInterface = new ethers.Contract(
+    NODE_INTERFACE,
+    NODE_INTERFACE_ABI,
+    mainnetProvider
+  );
+
+  // This estimates only the L1 posting component.
+  // Unlike gasEstimateComponents, it can work even if
+  // execution of the transaction would revert.
+  const result =
+    await nodeInterface.gasEstimateL1Component.staticCall(
+      executorAddress,
+      false,
+      calldata,
+      {
+        from: ownerAddress,
+      }
+    );
+
+  const gasEstimateForL1 = result[0];
+  const baseFee = result[1];
+  const l1BaseFeeEstimate = result[2];
+
+  if (baseFee <= 0n) {
+    throw new Error("Arbitrum returned an invalid L2 base fee.");
+  }
+
+  return {
+    gasEstimateForL1,
+    baseFee,
+    l1BaseFeeEstimate,
+  };
+}
+
+function calculateGasCost({
+  l2GasEstimate,
+  l1GasEstimate,
+  baseFee,
+}) {
+  const bufferedL2Gas = applyBuffer(
+    l2GasEstimate,
+    L2_GAS_BUFFER_BPS
+  );
+
+  const bufferedL1Gas = applyBuffer(
+    l1GasEstimate,
+    L1_GAS_BUFFER_BPS
+  );
+
+  const totalGas = bufferedL2Gas + bufferedL1Gas;
+  const l2CostWei = bufferedL2Gas * baseFee;
+  const l1CostWei = bufferedL1Gas * baseFee;
+
+  return {
+    bufferedL2Gas,
+    bufferedL1Gas,
+    totalGas,
+    l2CostWei,
+    l1CostWei,
+    totalCostWei: l2CostWei + l1CostWei,
+  };
 }
 
 async function main() {
@@ -52,14 +161,31 @@ async function main() {
   }
 
   if (!process.env.ARBITRUM_RPC_URL) {
-    throw new Error("ARBITRUM_RPC_URL is required for the local fork.");
+    throw new Error("ARBITRUM_RPC_URL is required.");
   }
 
   const provider = hre.ethers.provider;
   const network = await provider.getNetwork();
 
   if (network.chainId !== 42161n) {
-    throw new Error(`Expected fork chain 42161, got ${network.chainId}`);
+    throw new Error(
+      `Expected fork chain 42161, got ${network.chainId}`
+    );
+  }
+
+  // Separate real Arbitrum RPC for NodeInterface.
+  // Hardhat's local fork does not provide Arbitrum's virtual
+  // NodeInterface at address 0xC8.
+  const mainnetProvider = new ethers.JsonRpcProvider(
+    process.env.ARBITRUM_RPC_URL
+  );
+
+  const mainnetNetwork = await mainnetProvider.getNetwork();
+
+  if (mainnetNetwork.chainId !== 42161n) {
+    throw new Error(
+      `NodeInterface RPC is not Arbitrum One: ${mainnetNetwork.chainId}`
+    );
   }
 
   await provider.send("hardhat_mine", ["0x1"]);
@@ -201,22 +327,8 @@ async function main() {
     "WETH"
   );
 
-  // Do not deploy or simulate a flash loan if the quote
-  // cannot repay the borrowed amount plus Aave's premium.
-  if (best.surplus <= 0n) {
-    console.log("\n========== ROUTE REJECTED ==========");
-    console.log("Result: NOT PROFITABLE");
-    console.log("Reason: Return does not cover principal and Aave premium.");
-    console.log("Executor deployment skipped.");
-    console.log("Flash-loan simulation skipped.");
-    console.log("Workflow completed normally.");
-    console.log("\nNo transaction was sent to Arbitrum mainnet.");
-    return;
-  }
-
-  console.log("\nRoute is positive before gas.");
-  console.log("Proceeding with local flash-loan simulation.");
-
+  // Deploy only to the local fork. This creates a real destination
+  // address for the calldata estimate; it does not deploy on mainnet.
   const factory = await hre.ethers.getContractFactory(
     "FlashArbExecutor",
     owner
@@ -229,65 +341,231 @@ async function main() {
 
   await executor.waitForDeployment();
 
-  console.log(
-    "\nLocal executor deployed:",
-    await executor.getAddress()
+  const executorAddress = await executor.getAddress();
+
+  console.log("\nLocal executor deployed:", executorAddress);
+
+  const params = buildParams(best, forkBlock);
+
+  // First estimate the L1 posting cost using calldata with minProfit=0.
+  let calldata = factory.interface.encodeFunctionData(
+    "startArbitrage",
+    [ADDRESSES.weth, best.amountIn, params]
   );
 
-  const params = {
-    leg1: {
-      kind: 2,
-      router: ADDRESSES.camelotRouter,
-      tokenOut: ADDRESSES.arb,
-      v3Fee: 0,
-      minAmountOut: minimumAfterSlippage(best.intermediateOut),
-    },
+  const initialL1 = await estimateL1Component({
+    mainnetProvider,
+    executorAddress,
+    ownerAddress: owner.address,
+    calldata,
+  });
 
-    leg2: {
-      kind: 1,
-      router: ADDRESSES.uniswapRouter,
-      tokenOut: ADDRESSES.weth,
-      v3Fee: best.fee,
-      minAmountOut: minimumAfterSlippage(best.finalOut),
-    },
+  const initialBufferedL1 = applyBuffer(
+    initialL1.gasEstimateForL1,
+    L1_GAS_BUFFER_BPS
+  );
 
-    minProfit: 0n,
-    deadline: BigInt(forkBlock.timestamp + 3600),
-  };
+  const initialL1CostWei =
+    initialBufferedL1 * initialL1.baseFee;
 
-  console.log("\n========== FULL FLASH-LOAN SIMULATION ==========");
+  console.log("\n========== ARBITRUM L1 FEE ESTIMATE ==========");
   console.log(
-    "Minimum swap-output tolerance:",
-    Number(SLIPPAGE_BPS) / 100,
-    "%"
+    "Estimated L1 posting gas:",
+    initialL1.gasEstimateForL1.toString()
+  );
+  console.log(
+    "Buffered L1 posting gas:",
+    initialBufferedL1.toString()
+  );
+  console.log(
+    "L2 base fee:",
+    ethers.formatUnits(initialL1.baseFee, "gwei"),
+    "gwei"
+  );
+  console.log(
+    "Estimated L1 posting cost:",
+    ethers.formatEther(initialL1CostWei),
+    "ETH"
+  );
+
+  // If the route already loses before gas, there is no point
+  // estimating its execution gas.
+  if (best.surplus <= 0n) {
+    console.log("\n========== ROUTE REJECTED ==========");
+    console.log("Result: NOT PROFITABLE");
+    console.log("The route loses before transaction fees.");
+    console.log(
+      "L1 posting cost is shown for reference only."
+    );
+    console.log("L2 execution gas estimate skipped.");
+    console.log("Flash-loan simulation skipped.");
+    console.log("\nNo transaction was sent to Arbitrum mainnet.");
+    return;
+  }
+
+  console.log("\n========== L2 EXECUTION GAS ESTIMATE ==========");
+
+  let l2GasEstimate;
+
+  try {
+    l2GasEstimate =
+      await executor.startArbitrage.estimateGas(
+        ADDRESSES.weth,
+        best.amountIn,
+        params
+      );
+  } catch (error) {
+    const reason = describeError(error);
+
+    console.log("Local execution estimate reverted:", reason);
+
+    if (reason.includes("NOT_PROFITABLE")) {
+      console.log("Result: NOT PROFITABLE");
+      console.log("Flash-loan simulation skipped.");
+      console.log("\nNo transaction was sent to Arbitrum mainnet.");
+      return;
+    }
+
+    throw new Error(
+      `Unexpected local execution estimation failure: ${reason}`
+    );
+  }
+
+  console.log("Estimated L2 execution gas:", l2GasEstimate.toString());
+
+  // Combine local-fork L2 execution gas with the real Arbitrum
+  // NodeInterface L1 posting component.
+  let gasCost = calculateGasCost({
+    l2GasEstimate,
+    l1GasEstimate: initialL1.gasEstimateForL1,
+    baseFee: initialL1.baseFee,
+  });
+
+  // Set the executor's minimum profit to the estimated total fee.
+  // This prevents a future execution from accepting a trade that
+  // only repays Aave but fails to cover its transaction cost.
+  params.minProfit = gasCost.totalCostWei;
+
+  // Re-estimate the L1 component because minProfit changes calldata.
+  calldata = factory.interface.encodeFunctionData(
+    "startArbitrage",
+    [ADDRESSES.weth, best.amountIn, params]
+  );
+
+  const finalL1 = await estimateL1Component({
+    mainnetProvider,
+    executorAddress,
+    ownerAddress: owner.address,
+    calldata,
+  });
+
+  // Use the larger L1 estimate from both calldata versions.
+  const conservativeL1Gas =
+    finalL1.gasEstimateForL1 > initialL1.gasEstimateForL1
+      ? finalL1.gasEstimateForL1
+      : initialL1.gasEstimateForL1;
+
+  gasCost = calculateGasCost({
+    l2GasEstimate,
+    l1GasEstimate: conservativeL1Gas,
+    baseFee: finalL1.baseFee,
+  });
+
+  // Keep the contract's minimum profit aligned with the buffered
+  // transaction-fee estimate.
+  params.minProfit = gasCost.totalCostWei;
+
+  console.log("\n========== TOTAL GAS COST ==========");
+  console.log(
+    "Buffered L2 gas:",
+    gasCost.bufferedL2Gas.toString()
+  );
+  console.log(
+    "Buffered L1 gas:",
+    gasCost.bufferedL1Gas.toString()
+  );
+  console.log(
+    "Estimated L2 execution cost:",
+    ethers.formatEther(gasCost.l2CostWei),
+    "ETH"
+  );
+  console.log(
+    "Estimated L1 posting cost:",
+    ethers.formatEther(gasCost.l1CostWei),
+    "ETH"
+  );
+  console.log(
+    "Estimated total transaction cost:",
+    ethers.formatEther(gasCost.totalCostWei),
+    "ETH"
+  );
+
+  const netProfit = best.surplus - gasCost.totalCostWei;
+
+  console.log("\n========== NET PROFITABILITY ==========");
+  console.log(
+    "Surplus after Aave premium:",
+    ethers.formatEther(best.surplus),
+    "WETH"
+  );
+  console.log(
+    "Estimated transaction cost:",
+    ethers.formatEther(gasCost.totalCostWei),
+    "ETH"
+  );
+  console.log(
+    "Estimated net profit:",
+    ethers.formatEther(netProfit),
+    "WETH"
+  );
+
+  if (netProfit <= 0n) {
+    console.log("\n========== ROUTE REJECTED ==========");
+    console.log("Result: NOT PROFITABLE AFTER GAS");
+    console.log("Executor requires profit to cover estimated transaction fees.");
+    console.log("Final flash-loan simulation skipped.");
+    console.log("\nNo transaction was sent to Arbitrum mainnet.");
+    return;
+  }
+
+  console.log("\n========== FINAL FLASH-LOAN SIMULATION ==========");
+  console.log(
+    "Minimum required contract profit:",
+    ethers.formatEther(params.minProfit),
+    "WETH"
   );
 
   try {
-    const gasEstimate =
+    const finalGasEstimate =
       await executor.startArbitrage.estimateGas(
         ADDRESSES.weth,
         best.amountIn,
         params
       );
 
-    console.log("Full route simulation: SUCCESS");
-    console.log("Estimated gas units:", gasEstimate.toString());
+    console.log("Gas-aware flash-loan simulation: SUCCESS");
     console.log(
-      "Estimate includes the Aave flash loan and both swaps."
+      "Final estimated L2 gas units:",
+      finalGasEstimate.toString()
+    );
+    console.log(
+      "The route passed the minimum-profit check after estimated fees."
     );
   } catch (error) {
     const reason = describeError(error);
 
-    console.error("Full route simulation: REVERTED");
+    console.error("Final flash-loan simulation: REVERTED");
     console.error("Reason:", reason);
 
     throw new Error(
-      `Full flash-loan simulation reverted: ${reason}`
+      `Gas-aware flash-loan simulation reverted: ${reason}`
     );
   }
 
   console.log("\nNo transaction was sent to Arbitrum mainnet.");
   console.log("All simulated state changes remained on the local fork.");
+
+  mainnetProvider.destroy();
 }
 
 main().catch((error) => {
