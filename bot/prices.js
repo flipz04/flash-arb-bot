@@ -1,32 +1,228 @@
 
 const { ethers } = require("ethers");
-const { V2_ROUTER_ABI, V3_QUOTER_ABI } = require("./abis");
+
+const MULTICALL3_ADDRESS =
+  "0xca11bde05977b3631167028862be2a173976ca11";
+
+const MULTICALL3_ABI = [
+  "function aggregate3((address target,bool allowFailure,bytes callData)[] calls) payable returns ((bool success,bytes returnData)[] returnData)",
+];
+
+const V3_QUOTER_ABI = [
+  "function quoteExactInputSingle((address tokenIn,address tokenOut,uint256 amountIn,uint24 fee,uint160 sqrtPriceLimitX96) params) returns (uint256 amountOut,uint160 sqrtPriceX96After,uint32 initializedTicksCrossed,uint256 gasEstimate)",
+];
 
 const ALGEBRA_QUOTER_ABI = [
   "function quoteExactInputSingle(address tokenIn,address tokenOut,uint256 amountIn,uint160 limitSqrtPrice) returns (uint256 amountOut,uint16 fee)",
 ];
 
-async function quoteV2(
+const V3_INTERFACE = new ethers.Interface(V3_QUOTER_ABI);
+const ALGEBRA_INTERFACE = new ethers.Interface(ALGEBRA_QUOTER_ABI);
+const MULTICALL_INTERFACE = new ethers.Interface(MULTICALL3_ABI);
+
+const contractCaches = new WeakMap();
+
+function cachedContract(provider, address, abi, type) {
+  let cache = contractCaches.get(provider);
+
+  if (!cache) {
+    cache = new Map();
+    contractCaches.set(provider, cache);
+  }
+
+  const key = `${type}:${address.toLowerCase()}`;
+
+  if (!cache.has(key)) {
+    cache.set(key, new ethers.Contract(address, abi, provider));
+  }
+
+  return cache.get(key);
+}
+
+function encodeQuote(request) {
+  if (request.kind === "V3") {
+    return {
+      target: request.quoter,
+      allowFailure: true,
+      callData: V3_INTERFACE.encodeFunctionData(
+        "quoteExactInputSingle",
+        [{
+          tokenIn: request.tokenIn,
+          tokenOut: request.tokenOut,
+          amountIn: request.amountIn,
+          fee: request.fee,
+          sqrtPriceLimitX96: 0n,
+        }]
+      ),
+    };
+  }
+
+  if (request.kind === "ALGEBRA") {
+    return {
+      target: request.quoter,
+      allowFailure: true,
+      callData: ALGEBRA_INTERFACE.encodeFunctionData(
+        "quoteExactInputSingle",
+        [
+          request.tokenIn,
+          request.tokenOut,
+          request.amountIn,
+          0n,
+        ]
+      ),
+    };
+  }
+
+  throw new Error(`Unsupported quote kind: ${request.kind}`);
+}
+
+function decodeQuote(request, returnData) {
+  if (request.kind === "V3") {
+    const decoded = V3_INTERFACE.decodeFunctionResult(
+      "quoteExactInputSingle",
+      returnData
+    );
+
+    return decoded.amountOut;
+  }
+
+  if (request.kind === "ALGEBRA") {
+    const decoded = ALGEBRA_INTERFACE.decodeFunctionResult(
+      "quoteExactInputSingle",
+      returnData
+    );
+
+    return decoded.amountOut;
+  }
+
+  throw new Error(`Unsupported quote kind: ${request.kind}`);
+}
+
+async function quoteOne(provider, request, blockTag) {
+  try {
+    const contract = request.kind === "V3"
+      ? cachedContract(
+          provider,
+          request.quoter,
+          V3_QUOTER_ABI,
+          "v3"
+        )
+      : cachedContract(
+          provider,
+          request.quoter,
+          ALGEBRA_QUOTER_ABI,
+          "algebra"
+        );
+
+    if (request.kind === "V3") {
+      const result =
+        await contract.quoteExactInputSingle.staticCall(
+          {
+            tokenIn: request.tokenIn,
+            tokenOut: request.tokenOut,
+            amountIn: request.amountIn,
+            fee: request.fee,
+            sqrtPriceLimitX96: 0n,
+          },
+          { blockTag }
+        );
+
+      return result.amountOut;
+    }
+
+    const result =
+      await contract.quoteExactInputSingle.staticCall(
+        request.tokenIn,
+        request.tokenOut,
+        request.amountIn,
+        0n,
+        { blockTag }
+      );
+
+    return result.amountOut;
+  } catch {
+    return null;
+  }
+}
+
+async function quoteMany(
   provider,
-  routerAddress,
-  tokenIn,
-  tokenOut,
-  amountIn,
-  blockTag
+  requests,
+  blockTag,
+  batchSize = 80
 ) {
-  const router = new ethers.Contract(
-    routerAddress,
-    V2_ROUTER_ABI,
-    provider
-  );
+  if (!Array.isArray(requests)) {
+    throw new Error("quoteMany expects an array of requests.");
+  }
 
-  const amounts = await router.getAmountsOut.staticCall(
-    amountIn,
-    [tokenIn, tokenOut],
-    { blockTag }
-  );
+  if (requests.length === 0) {
+    return [];
+  }
 
-  return amounts[amounts.length - 1];
+  const results = new Array(requests.length).fill(null);
+
+  for (
+    let offset = 0;
+    offset < requests.length;
+    offset += batchSize
+  ) {
+    const end = Math.min(offset + batchSize, requests.length);
+    const batch = requests.slice(offset, end);
+
+    try {
+      const calls = batch.map(encodeQuote);
+
+      const callData = MULTICALL_INTERFACE.encodeFunctionData(
+        "aggregate3",
+        [calls]
+      );
+
+      const rawResult = await provider.call(
+        {
+          to: MULTICALL3_ADDRESS,
+          data: callData,
+        },
+        blockTag
+      );
+
+      const decoded = MULTICALL_INTERFACE.decodeFunctionResult(
+        "aggregate3",
+        rawResult
+      );
+
+      const returnData = decoded[0];
+
+      for (let i = 0; i < batch.length; i++) {
+        if (!returnData[i].success) {
+          results[offset + i] = null;
+          continue;
+        }
+
+        try {
+          results[offset + i] = decodeQuote(
+            batch[i],
+            returnData[i].returnData
+          );
+        } catch {
+          results[offset + i] = null;
+        }
+      }
+    } catch (batchError) {
+      // If Multicall itself fails, preserve coverage by
+      // retrying each quote individually.
+      const fallbackResults = await Promise.all(
+        batch.map(request =>
+          quoteOne(provider, request, blockTag)
+        )
+      );
+
+      for (let i = 0; i < fallbackResults.length; i++) {
+        results[offset + i] = fallbackResults[i];
+      }
+    }
+  }
+
+  return results;
 }
 
 async function quoteV3(
@@ -38,24 +234,18 @@ async function quoteV3(
   amountIn,
   blockTag
 ) {
-  const quoter = new ethers.Contract(
-    quoterAddress,
-    V3_QUOTER_ABI,
-    provider
-  );
-
-  const result = await quoter.quoteExactInputSingle.staticCall(
+  return quoteOne(
+    provider,
     {
+      kind: "V3",
+      quoter: quoterAddress,
       tokenIn,
       tokenOut,
-      amountIn,
       fee,
-      sqrtPriceLimitX96: 0n,
+      amountIn,
     },
-    { blockTag }
+    blockTag
   );
-
-  return result.amountOut;
 }
 
 async function quoteAlgebra(
@@ -66,21 +256,17 @@ async function quoteAlgebra(
   amountIn,
   blockTag
 ) {
-  const quoter = new ethers.Contract(
-    quoterAddress,
-    ALGEBRA_QUOTER_ABI,
-    provider
+  return quoteOne(
+    provider,
+    {
+      kind: "ALGEBRA",
+      quoter: quoterAddress,
+      tokenIn,
+      tokenOut,
+      amountIn,
+    },
+    blockTag
   );
-
-  const result = await quoter.quoteExactInputSingle.staticCall(
-    tokenIn,
-    tokenOut,
-    amountIn,
-    0n,
-    { blockTag }
-  );
-
-  return result.amountOut;
 }
 
 async function quoteLeg(
@@ -90,17 +276,6 @@ async function quoteLeg(
   amountIn,
   blockTag
 ) {
-  if (leg.kind === "V2") {
-    return quoteV2(
-      provider,
-      leg.router,
-      tokenIn,
-      leg.tokenOut,
-      amountIn,
-      blockTag
-    );
-  }
-
   if (leg.kind === "V3") {
     if (!leg.quoter) {
       throw new Error("V3 leg is missing its quoter address.");
@@ -136,8 +311,8 @@ async function quoteLeg(
 }
 
 module.exports = {
-  quoteV2,
   quoteV3,
   quoteAlgebra,
   quoteLeg,
+  quoteMany,
 };
