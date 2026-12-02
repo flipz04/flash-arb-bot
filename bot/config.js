@@ -5,176 +5,206 @@ const fs = require("fs");
 const path = require("path");
 const { ethers } = require("ethers");
 
-function optionalNumber(name, fallback) {
-  const value = process.env[name];
-  const result = value === undefined || value === "" ? fallback : Number(value);
+const EXPECTED_CHAIN_ID = 42161n;
 
-  if (!Number.isFinite(result)) {
+function numberFromEnv(name, fallback) {
+  const raw = process.env[name];
+  const value = raw === undefined || raw.trim() === ""
+    ? fallback
+    : Number(raw);
+
+  if (!Number.isFinite(value)) {
     throw new Error(`${name} must be a valid number.`);
   }
 
-  return result;
+  return value;
 }
 
-function validAddress(value, name) {
+function requireAddress(value, name) {
   if (typeof value !== "string" || !ethers.isAddress(value)) {
-    throw new Error(`${name} is not a valid Ethereum address: ${value}`);
+    throw new Error(`${name} is not a valid address: ${value}`);
+  }
+}
+
+function validateToken(token, label) {
+  if (!token || typeof token !== "object") {
+    throw new Error(`${label} is missing.`);
+  }
+
+  requireAddress(token.address, `${label}.address`);
+
+  if (
+    !Number.isInteger(token.decimals) ||
+    token.decimals < 0 ||
+    token.decimals > 36
+  ) {
+    throw new Error(`${label} has invalid decimals.`);
+  }
+
+  if (typeof token.symbol !== "string" || !token.symbol.trim()) {
+    throw new Error(`${label} has no symbol.`);
   }
 }
 
 function validateLeg(leg, expectedTokenOut, label) {
   if (!leg || !["V2", "V3", "ALGEBRA"].includes(leg.kind)) {
-    throw new Error(`${label}: unsupported or missing DEX kind.`);
+    throw new Error(`${label} has an unsupported DEX kind.`);
   }
 
-  validAddress(leg.router, `${label}.router`);
-  validAddress(leg.tokenOut, `${label}.tokenOut`);
+  requireAddress(leg.router, `${label}.router`);
+  requireAddress(leg.tokenOut, `${label}.tokenOut`);
 
-  if (leg.tokenOut.toLowerCase() !== expectedTokenOut.toLowerCase()) {
-    throw new Error(`${label}.tokenOut does not match the configured route token.`);
+  if (
+    leg.tokenOut.toLowerCase() !== expectedTokenOut.toLowerCase()
+  ) {
+    throw new Error(`${label}.tokenOut does not match the route.`);
   }
 
-  if (leg.kind === "V2" || leg.kind === "V3" || leg.kind === "ALGEBRA") {
-    if (leg.kind !== "V2") {
-      validAddress(leg.quoter, `${label}.quoter`);
-    }
+  if (leg.kind !== "V2") {
+    requireAddress(leg.quoter, `${label}.quoter`);
   }
 
   if (leg.kind === "V3") {
     const fees = leg.v3FeeTiers ||
-      (leg.v3Fee !== undefined ? [leg.v3Fee] : [100, 500, 3000, 10000]);
+      (leg.v3Fee !== undefined
+        ? [leg.v3Fee]
+        : [100, 500, 3000, 10000]);
 
     if (!Array.isArray(fees) || fees.length === 0) {
-      throw new Error(`${label} must have at least one V3 fee tier.`);
+      throw new Error(`${label} needs at least one V3 fee tier.`);
     }
 
     for (const fee of fees) {
       if (!Number.isInteger(fee) || fee <= 0 || fee > 1000000) {
-        throw new Error(`${label} contains an invalid V3 fee tier: ${fee}`);
+        throw new Error(`${label} has an invalid V3 fee tier.`);
       }
     }
   }
 }
 
 function loadPairs() {
-  const pairsPath = path.join(__dirname, "Pairs.json");
-  let parsed;
+  const file = path.join(__dirname, "Pairs.json");
+
+  let pairs;
 
   try {
-    parsed = JSON.parse(fs.readFileSync(pairsPath, "utf8"));
-  } catch (err) {
-    throw new Error(`Could not read bot/Pairs.json: ${err.message}`);
+    pairs = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    throw new Error(`Could not read bot/Pairs.json: ${error.message}`);
   }
 
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error("bot/Pairs.json must contain a non-empty array.");
+  if (!Array.isArray(pairs) || pairs.length === 0) {
+    throw new Error("bot/Pairs.json must contain at least one route.");
   }
 
   const labels = new Set();
 
-  for (const [i, pair] of parsed.entries()) {
-    const label = pair.label || `Pair ${i + 1}`;
+  for (const [index, pair] of pairs.entries()) {
+    const label = pair.label || `Route ${index + 1}`;
 
     if (labels.has(label)) {
-      throw new Error(`Duplicate pair label: ${label}`);
+      throw new Error(`Duplicate route label: ${label}`);
     }
+
     labels.add(label);
 
-    if (!pair.borrowedToken || !pair.intermediateToken) {
-      throw new Error(`${label}: borrowedToken and intermediateToken are required.`);
-    }
+    validateToken(pair.borrowedToken, `${label}.borrowedToken`);
+    validateToken(pair.intermediateToken, `${label}.intermediateToken`);
 
-    validAddress(pair.borrowedToken.address, `${label}.borrowedToken.address`);
-    validAddress(pair.intermediateToken.address, `${label}.intermediateToken.address`);
-
-    for (const token of [pair.borrowedToken, pair.intermediateToken]) {
-      if (!Number.isInteger(token.decimals) || token.decimals < 0 || token.decimals > 36) {
-        throw new Error(`${label}: invalid decimals for ${token.symbol}.`);
-      }
-
-      if (typeof token.symbol !== "string" || token.symbol.length === 0) {
-        throw new Error(`${label}: token symbol is missing.`);
-      }
-    }
-
-    if (pair.borrowedToken.address.toLowerCase() === pair.intermediateToken.address.toLowerCase()) {
-      throw new Error(`${label}: borrowed and intermediate tokens must differ.`);
+    if (
+      pair.borrowedToken.address.toLowerCase() ===
+      pair.intermediateToken.address.toLowerCase()
+    ) {
+      throw new Error(`${label}: route tokens must be different.`);
     }
 
     if (!Array.isArray(pair.tradeSizes) || pair.tradeSizes.length === 0) {
-      throw new Error(`${label}: tradeSizes must be a non-empty array.`);
+      throw new Error(`${label} needs at least one trade size.`);
     }
 
     for (const size of pair.tradeSizes) {
       try {
-        if (!Number.isFinite(Number(size)) || Number(size) <= 0) {
-          throw new Error("Trade size must be positive.");
-        }
-        ethers.parseUnits(String(size), pair.borrowedToken.decimals);
+        const parsed = ethers.parseUnits(
+          String(size),
+          pair.borrowedToken.decimals
+        );
+
+        if (parsed <= 0n) throw new Error("Trade size must be positive.");
       } catch {
-        throw new Error(`${label}: invalid trade size ${size}.`);
+        throw new Error(`${label} has an invalid trade size: ${size}`);
       }
     }
 
-    validateLeg(pair.legOut, pair.intermediateToken.address, `${label}.legOut`);
-    validateLeg(pair.legBack, pair.borrowedToken.address, `${label}.legBack`);
+    validateLeg(
+      pair.legOut,
+      pair.intermediateToken.address,
+      `${label}.legOut`
+    );
+
+    validateLeg(
+      pair.legBack,
+      pair.borrowedToken.address,
+      `${label}.legBack`
+    );
   }
 
-  console.log(`Configuration source: ${pairsPath}`);
-  console.log(`Loaded ${parsed.length} route(s) from bot/Pairs.json.`);
+  console.log(`Loaded ${pairs.length} route(s) from bot/Pairs.json.`);
 
-  return parsed;
+  return pairs;
 }
 
-const dryRunValue = (process.env.DRY_RUN ?? "true").toLowerCase();
+const rpcUrl = process.env.ARBITRUM_RPC_URL || "";
 
-if (dryRunValue !== "true") {
-  throw new Error("Safety stop: this Sepolia scanner requires DRY_RUN=true.");
+if (!rpcUrl) {
+  throw new Error("ARBITRUM_RPC_URL is required for Arbitrum One.");
 }
 
-const minProfitBufferNumber = optionalNumber("MIN_PROFIT_BUFFER_BPS", 5000);
-const slippageNumber = optionalNumber("SLIPPAGE_BPS", 50);
-const premiumNumber = optionalNumber("AAVE_FLASH_LOAN_PREMIUM_BPS", 5);
+// Live execution remains disabled during the rebuild.
+const dryRun = true;
 
-if (!Number.isInteger(minProfitBufferNumber) || minProfitBufferNumber < 0 || minProfitBufferNumber > 10000) {
-  throw new Error("MIN_PROFIT_BUFFER_BPS must be an integer from 0 to 10000.");
+const minProfitUsd = numberFromEnv("MIN_PROFIT_USD", 0.01);
+const minProfitBuffer = numberFromEnv("MIN_PROFIT_BUFFER_BPS", 5000);
+const slippage = numberFromEnv("SLIPPAGE_BPS", 50);
+const gasBuffer = numberFromEnv("GAS_PRICE_BUFFER_PCT", 20);
+
+for (const [name, value] of [
+  ["MIN_PROFIT_BUFFER_BPS", minProfitBuffer],
+  ["SLIPPAGE_BPS", slippage],
+]) {
+  if (!Number.isInteger(value) || value < 0 || value > 10000) {
+    throw new Error(`${name} must be an integer from 0 to 10000.`);
+  }
 }
 
-if (!Number.isInteger(slippageNumber) || slippageNumber < 0 || slippageNumber > 10000) {
-  throw new Error("SLIPPAGE_BPS must be an integer from 0 to 10000.");
-}
-
-if (!Number.isInteger(premiumNumber) || premiumNumber < 0 || premiumNumber > 10000) {
-  throw new Error("AAVE_FLASH_LOAN_PREMIUM_BPS must be an integer from 0 to 10000.");
+if (minProfitUsd < 0 || gasBuffer < 0) {
+  throw new Error("Profit and gas settings cannot be negative.");
 }
 
 const config = {
-  rpcUrl: process.env.ARBITRUM_SEPOLIA_RPC_URL || "",
-  dryRun: true,
+  expectedChainId: EXPECTED_CHAIN_ID,
+  rpcUrl,
+
+  dryRun,
   privateKey: undefined,
-  contractAddress: process.env.CONTRACT_ADDRESS,
+  contractAddress: process.env.CONTRACT_ADDRESS || "",
 
-  aaveFlashLoanPremiumBps: BigInt(premiumNumber),
-  minProfitUsd: optionalNumber("MIN_PROFIT_USD", 5),
-  minProfitBufferBps: BigInt(minProfitBufferNumber),
-  slippageBps: BigInt(slippageNumber),
+  minProfitUsd,
+  minProfitBufferBps: BigInt(minProfitBuffer),
+  slippageBps: BigInt(slippage),
 
-  gasLimitEstimate: BigInt(optionalNumber("GAS_LIMIT_ESTIMATE", 700000)),
-  gasPriceBufferPct: optionalNumber("GAS_PRICE_BUFFER_PCT", 20),
+  gasLimitEstimate: BigInt(
+    numberFromEnv("GAS_LIMIT_ESTIMATE", 700000)
+  ),
+  gasPriceBufferPct: gasBuffer,
 
   pairs: loadPairs(),
 };
 
-if (!config.rpcUrl) {
-  throw new Error("ARBITRUM_SEPOLIA_RPC_URL is required.");
-}
-
-if (config.minProfitUsd < 0 || config.gasPriceBufferPct < 0) {
-  throw new Error("Profit and gas settings cannot be negative.");
-}
-
 if (config.gasLimitEstimate <= 0n) {
   throw new Error("GAS_LIMIT_ESTIMATE must be positive.");
 }
+
+console.log("Network configuration: Arbitrum One (42161)");
+console.log("Live transactions: DISABLED during rebuild");
 
 module.exports = config;
