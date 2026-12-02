@@ -3,6 +3,9 @@ name: Arbitrum Mainnet Cross-DEX Discovery
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - arbitrum-fork-simulation
 
 permissions:
   contents: read
