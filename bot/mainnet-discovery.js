@@ -1,15 +1,19 @@
+
 const { ethers } = require("ethers");
 const { quoteMany } = require("./prices");
 
 const CHAIN_ID = 42161n;
 const BPS = 10000n;
-const CONCURRENCY = 6;
+
+const TOKEN_VERIFY_CONCURRENCY = 6;
+const PAIR_SCAN_CONCURRENCY = 2;
+
 const QUOTE_BATCH_SIZE = 80;
+const RPC_TIMEOUT_MS = 20000;
 const MAX_ERROR_LOGS = 20;
 
 const AAVE_POOL = "0x794a61358d6845594f94dc1db02a252b5b4814ad";
 
-// Candidate Arbitrum assets. Each candidate is verified on-chain.
 const TOKEN_CANDIDATES = [
   { symbol: "WETH", address: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1", decimals: 18, sizes: ["0.01", "0.05"] },
   { symbol: "USDC", address: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", decimals: 6, sizes: ["100", "500"] },
@@ -66,7 +70,9 @@ function mapWithLimit(items, limit, mapper) {
   async function worker() {
     while (true) {
       const index = nextIndex++;
+
       if (index >= items.length) return;
+
       results[index] = await mapper(items[index], index);
     }
   }
@@ -144,12 +150,7 @@ function buildLegs() {
   );
 }
 
-function buildQuoteRequest(
-  leg,
-  tokenIn,
-  tokenOut,
-  amountIn
-) {
+function buildQuoteRequest(leg, tokenIn, tokenOut, amountIn) {
   const request = {
     kind: leg.venue.type,
     quoter: leg.venue.quoter,
@@ -165,12 +166,7 @@ function buildQuoteRequest(
   return request;
 }
 
-function recordQuoteFailure(
-  leg,
-  tokenIn,
-  tokenOut,
-  stats
-) {
+function recordQuoteFailure(leg, tokenIn, tokenOut, stats) {
   stats.failedQuotes++;
 
   if (stats.failedQuotes <= MAX_ERROR_LOGS) {
@@ -192,10 +188,151 @@ function formatAmount(amount, token) {
   return ethers.formatUnits(amount, token.decimals);
 }
 
+async function scanDirection(
+  provider,
+  borrowToken,
+  intermediateToken,
+  size,
+  legs,
+  blockTag,
+  premiumBps,
+  stats
+) {
+  // Quote every first-leg pool in one or more Multicall batches.
+  stats.firstLegAttempts += legs.length;
+
+  const firstRequests = legs.map((leg) =>
+    buildQuoteRequest(
+      leg,
+      borrowToken,
+      intermediateToken,
+      size.amount
+    )
+  );
+
+  const firstAmounts = await quoteMany(
+    provider,
+    firstRequests,
+    blockTag,
+    QUOTE_BATCH_SIZE
+  );
+
+  // Retain the highest-output first leg from each exchange.
+  const bestByVenue = new Map();
+
+  for (let i = 0; i < firstAmounts.length; i++) {
+    const amountOut = firstAmounts[i];
+    const leg = legs[i];
+
+    if (amountOut === null || amountOut <= 0n) {
+      recordQuoteFailure(
+        leg,
+        borrowToken,
+        intermediateToken,
+        stats
+      );
+      continue;
+    }
+
+    stats.successfulQuotes++;
+
+    const previous = bestByVenue.get(leg.venue.name);
+
+    if (!previous || amountOut > previous.amountOut) {
+      bestByVenue.set(leg.venue.name, {
+        leg,
+        amountOut,
+      });
+    }
+  }
+
+  const firstQuotes = [...bestByVenue.values()];
+
+  if (firstQuotes.length < 2) {
+    return null;
+  }
+
+  // Never build a route that starts and ends on the same exchange.
+  const routeJobs = [];
+
+  for (const first of firstQuotes) {
+    for (const secondLeg of legs) {
+      if (secondLeg.venue.name === first.leg.venue.name) {
+        continue;
+      }
+
+      routeJobs.push({ first, secondLeg });
+    }
+  }
+
+  stats.secondLegAttempts += routeJobs.length;
+
+  const secondRequests = routeJobs.map(({ first, secondLeg }) =>
+    buildQuoteRequest(
+      secondLeg,
+      intermediateToken,
+      borrowToken,
+      first.amountOut
+    )
+  );
+
+  const secondAmounts = await quoteMany(
+    provider,
+    secondRequests,
+    blockTag,
+    QUOTE_BATCH_SIZE
+  );
+
+  let bestRoute = null;
+
+  for (let i = 0; i < routeJobs.length; i++) {
+    const { first, secondLeg } = routeJobs[i];
+    const finalAmount = secondAmounts[i];
+
+    if (finalAmount === null || finalAmount <= 0n) {
+      recordQuoteFailure(
+        secondLeg,
+        intermediateToken,
+        borrowToken,
+        stats
+      );
+      continue;
+    }
+
+    stats.successfulQuotes++;
+    stats.completedRoutes++;
+
+    const premium =
+      (size.amount * premiumBps + BPS / 2n) / BPS;
+
+    const surplus =
+      finalAmount - size.amount - premium;
+
+    if (surplus > 0n) {
+      stats.positiveBeforeGas++;
+    }
+
+    if (!bestRoute || surplus > bestRoute.surplus) {
+      bestRoute = {
+        borrowToken,
+        intermediateToken,
+        size: size.text,
+        firstLeg: first.leg,
+        secondLeg,
+        finalAmount,
+        premium,
+        surplus,
+      };
+    }
+  }
+
+  return bestRoute;
+}
+
 async function scanPair(
   provider,
-  tokenIn,
-  tokenOut,
+  tokenA,
+  tokenB,
   legs,
   blockTag,
   premiumBps,
@@ -203,213 +340,92 @@ async function scanPair(
 ) {
   console.log(
     "\n========== " +
-    tokenIn.symbol +
-    "/" +
-    tokenOut.symbol +
+    tokenA.symbol + "/" + tokenB.symbol +
     " and reverse =========="
   );
 
   const directions = [
-    [tokenIn, tokenOut],
-    [tokenOut, tokenIn],
+    [tokenA, tokenB],
+    [tokenB, tokenA],
   ];
 
   for (const [borrowToken, intermediateToken] of directions) {
     let bestRoute = null;
 
-    const sizes = borrowToken.sizes.map((value) => ({
-      text: value,
-      amount: ethers.parseUnits(
-        value,
-        borrowToken.decimals
-      ),
-    }));
+    for (const value of borrowToken.sizes) {
+      const size = {
+        text: value,
+        amount: ethers.parseUnits(
+          value,
+          borrowToken.decimals
+        ),
+      };
 
-    for (const size of sizes) {
-      // Batch all first-leg quotes into Multicall requests.
-      stats.firstLegAttempts += legs.length;
-
-      const firstRequests = legs.map((leg) =>
-        buildQuoteRequest(
-          leg,
-          borrowToken,
-          intermediateToken,
-          size.amount
-        )
-      );
-
-      const firstAmounts = await quoteMany(
+      const route = await scanDirection(
         provider,
-        firstRequests,
+        borrowToken,
+        intermediateToken,
+        size,
+        legs,
         blockTag,
-        QUOTE_BATCH_SIZE
+        premiumBps,
+        stats
       );
 
-      const validFirstQuotes = [];
-
-      for (let i = 0; i < firstAmounts.length; i++) {
-        const amountOut = firstAmounts[i];
-        const leg = legs[i];
-
-        if (amountOut === null || amountOut <= 0n) {
-          recordQuoteFailure(
-            leg,
-            borrowToken,
-            intermediateToken,
-            stats
-          );
-          continue;
-        }
-
-        stats.successfulQuotes++;
-
-        validFirstQuotes.push({
-          leg,
-          amountOut,
-        });
-      }
-
-      // Build every possible second-leg route from valid first quotes.
-      const routeJobs = [];
-
-      for (const first of validFirstQuotes) {
-        for (const secondLeg of legs) {
-          routeJobs.push({
-            first,
-            secondLeg,
-          });
-        }
-      }
-
-      stats.secondLegAttempts += routeJobs.length;
-
-      // Batch all second-leg quotes. Each request uses the output
-      // amount from its corresponding first-leg quote.
-      const secondRequests = routeJobs.map(({ first, secondLeg }) =>
-        buildQuoteRequest(
-          secondLeg,
-          intermediateToken,
-          borrowToken,
-          first.amountOut
-        )
-      );
-
-      const secondAmounts = await quoteMany(
-        provider,
-        secondRequests,
-        blockTag,
-        QUOTE_BATCH_SIZE
-      );
-
-      for (let i = 0; i < routeJobs.length; i++) {
-        const { first, secondLeg } = routeJobs[i];
-        const finalAmount = secondAmounts[i];
-
-        if (finalAmount === null || finalAmount <= 0n) {
-          recordQuoteFailure(
-            secondLeg,
-            intermediateToken,
-            borrowToken,
-            stats
-          );
-          continue;
-        }
-
-        stats.successfulQuotes++;
-        stats.completedRoutes++;
-
-        // Aave premium uses half-up rounding.
-        const premium =
-          (size.amount * premiumBps + BPS / 2n) / BPS;
-
-        const surplus =
-          finalAmount -
-          size.amount -
-          premium;
-
-        const result = {
-          borrowToken,
-          intermediateToken,
-          size: size.text,
-          firstLeg: first.leg,
-          secondLeg,
-          finalAmount,
-          premium,
-          surplus,
-        };
-
-        if (
-          bestRoute === null ||
-          surplus > bestRoute.surplus
-        ) {
-          bestRoute = result;
-        }
-
-        if (surplus > 0n) {
-          stats.positiveBeforeGas++;
-        }
+      if (
+        route &&
+        (!bestRoute || route.surplus > bestRoute.surplus)
+      ) {
+        bestRoute = route;
       }
     }
 
     if (!bestRoute) {
       console.log(
-        "No completed quotes for " +
-        borrowToken.symbol +
-        "->" +
+        "No completed cross-DEX quotes for " +
+        borrowToken.symbol + "->" +
         intermediateToken.symbol
       );
-
       continue;
     }
 
-    const route = bestRoute;
-
     console.log(
       "\nBEST " +
-      borrowToken.symbol +
-      "->" +
-      intermediateToken.symbol +
-      ": " +
-      route.firstLeg.venue.name +
-      " (" +
-      (route.firstLeg.fee === null
+      borrowToken.symbol + "->" +
+      intermediateToken.symbol + ": " +
+      bestRoute.firstLeg.venue.name + " (" +
+      (bestRoute.firstLeg.fee === null
         ? "Algebra"
-        : route.firstLeg.fee) +
+        : bestRoute.firstLeg.fee) +
       ") -> " +
-      route.secondLeg.venue.name +
-      " (" +
-      (route.secondLeg.fee === null
+      bestRoute.secondLeg.venue.name + " (" +
+      (bestRoute.secondLeg.fee === null
         ? "Algebra"
-        : route.secondLeg.fee) +
+        : bestRoute.secondLeg.fee) +
       ")"
     );
 
     console.log(
       "Borrow size: " +
-      route.size +
-      " " +
-      borrowToken.symbol
+      bestRoute.size + " " + borrowToken.symbol
     );
 
     console.log(
       "Returned: " +
-      formatAmount(route.finalAmount, borrowToken) +
-      " " +
-      borrowToken.symbol
+      formatAmount(bestRoute.finalAmount, borrowToken) +
+      " " + borrowToken.symbol
     );
 
     console.log(
       "Aave premium: " +
-      formatAmount(route.premium, borrowToken) +
-      " " +
-      borrowToken.symbol
+      formatAmount(bestRoute.premium, borrowToken) +
+      " " + borrowToken.symbol
     );
 
     console.log(
       "Surplus before gas: " +
-      formatAmount(route.surplus, borrowToken) +
-      " " +
-      borrowToken.symbol
+      formatAmount(bestRoute.surplus, borrowToken) +
+      " " + borrowToken.symbol
     );
   }
 }
@@ -431,8 +447,7 @@ async function main() {
   );
 
   console.log(
-    "Candidate token count: " +
-    TOKEN_CANDIDATES.length
+    "Candidate token count: " + TOKEN_CANDIDATES.length
   );
 
   const rpcUrl = process.env.ARBITRUM_RPC_URL;
@@ -441,7 +456,10 @@ async function main() {
     throw new Error("Missing ARBITRUM_RPC_URL");
   }
 
-  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  const rpcConnection = new ethers.FetchRequest(rpcUrl);
+  rpcConnection.timeout = RPC_TIMEOUT_MS;
+
+  const provider = new ethers.JsonRpcProvider(rpcConnection);
   const network = await provider.getNetwork();
 
   if (network.chainId !== CHAIN_ID) {
@@ -469,7 +487,7 @@ async function main() {
   const verified = (
     await mapWithLimit(
       TOKEN_CANDIDATES,
-      CONCURRENCY,
+      TOKEN_VERIFY_CONCURRENCY,
       (token) => verifyToken(provider, token)
     )
   ).filter(Boolean);
@@ -491,11 +509,7 @@ async function main() {
 
   await Promise.all(
     VENUES.map((venue) =>
-      hasCode(
-        provider,
-        venue.quoter,
-        venue.name + " quoter"
-      )
+      hasCode(provider, venue.quoter, venue.name + " quoter")
     )
   );
 
@@ -507,25 +521,18 @@ async function main() {
     provider
   );
 
-  const premiumBps =
-    await aave.FLASHLOAN_PREMIUM_TOTAL();
+  const premiumBps = await aave.FLASHLOAN_PREMIUM_TOTAL();
 
   console.log(
-    "Aave flash-loan premium: " +
-    premiumBps +
-    " bps"
+    "Aave flash-loan premium: " + premiumBps + " bps"
   );
 
   const legs = buildLegs();
   const pairs = [];
 
-  // Generate every unique pair automatically.
   for (let i = 0; i < verified.length; i++) {
     for (let j = i + 1; j < verified.length; j++) {
-      pairs.push([
-        verified[i],
-        verified[j],
-      ]);
+      pairs.push([verified[i], verified[j]]);
     }
   }
 
@@ -537,55 +544,62 @@ async function main() {
     " DIRECTIONS) =========="
   );
 
-  for (const [tokenA, tokenB] of pairs) {
-    await scanPair(
-      provider,
-      tokenA,
-      tokenB,
-      legs,
-      blockTag,
-      premiumBps,
-      stats
-    );
-  }
+  await mapWithLimit(
+    pairs,
+    PAIR_SCAN_CONCURRENCY,
+    async ([tokenA, tokenB], index) => {
+      const pairStarted = Date.now();
+
+      console.log(
+        "\nStarting pair " +
+        (index + 1) + "/" + pairs.length + ": " +
+        tokenA.symbol + "/" + tokenB.symbol
+      );
+
+      await scanPair(
+        provider,
+        tokenA,
+        tokenB,
+        legs,
+        blockTag,
+        premiumBps,
+        stats
+      );
+
+      console.log(
+        "Finished pair " +
+        (index + 1) + "/" + pairs.length +
+        " in " +
+        ((Date.now() - pairStarted) / 1000).toFixed(1) +
+        " seconds"
+      );
+    }
+  );
 
   console.log("\n========== SCAN SUMMARY ==========");
 
+  console.log("Verified assets: " + verified.length);
+  console.log("Unordered token pairs: " + pairs.length);
+  console.log("Pair directions: " + pairs.length * 2);
+
   console.log(
-    "Verified assets: " + verified.length
+    "First-leg quote attempts: " + stats.firstLegAttempts
   );
 
   console.log(
-    "Unordered token pairs: " + pairs.length
+    "Second-leg quote attempts: " + stats.secondLegAttempts
   );
 
   console.log(
-    "Pair directions: " + pairs.length * 2
+    "Successful quote calls: " + stats.successfulQuotes
   );
 
   console.log(
-    "First-leg quote attempts: " +
-    stats.firstLegAttempts
+    "Failed quote calls: " + stats.failedQuotes
   );
 
   console.log(
-    "Second-leg quote attempts: " +
-    stats.secondLegAttempts
-  );
-
-  console.log(
-    "Successful quote calls: " +
-    stats.successfulQuotes
-  );
-
-  console.log(
-    "Failed quote calls: " +
-    stats.failedQuotes
-  );
-
-  console.log(
-    "Completed round-trip routes: " +
-    stats.completedRoutes
+    "Completed round-trip routes: " + stats.completedRoutes
   );
 
   console.log(
@@ -600,7 +614,9 @@ async function main() {
   );
 
   console.log(
-    "IMPORTANT: gas, execution races, liquidity depth beyond the quoted size, and Aave reserve eligibility are not fully validated here."
+    "IMPORTANT: gas, execution races, liquidity depth beyond " +
+    "the quoted size, and Aave reserve eligibility are not " +
+    "fully validated here."
   );
 
   console.log(
