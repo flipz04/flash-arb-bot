@@ -1,29 +1,273 @@
-require("@nomicfoundation/hardhat-toolbox");
-require("dotenv").config();
+const hre = require("hardhat");
+const { ethers } = require("ethers");
+const { quoteV3, quoteAlgebra } = require("../bot/prices");
 
-const { ARBITRUM_RPC_URL, ARBITRUM_SEPOLIA_RPC_URL, PRIVATE_KEY } = process.env;
-
-const accounts = PRIVATE_KEY ? [PRIVATE_KEY] : [];
-
-/** @type import('hardhat/config').HardhatUserConfig */
-module.exports = {
-  solidity: {
-    version: "0.8.20",
-    settings: {
-      optimizer: { enabled: true, runs: 200 },
-    },
-  },
-  networks: {
-    hardhat: {},
-    arbitrum: {
-      url: ARBITRUM_RPC_URL || "",
-      accounts,
-      chainId: 42161,
-    },
-    arbitrumSepolia: {
-      url: ARBITRUM_SEPOLIA_RPC_URL || "",
-      accounts,
-      chainId: 421614,
-    },
-  },
+const ADDRESSES = {
+  aaveProvider: "0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb",
+  aavePool: "0x794a61358d6845594f94dc1db02a252b5b4814ad",
+  weth: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+  usdt0: "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+  camelotQuoter: "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
+  camelotRouter: "0x1F721E2E82F6676FCE4eA07A5958cF098D339e18",
+  uniswapQuoter: "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
+  uniswapRouter: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
 };
+
+const SIZES = ["0.001", "0.005", "0.01", "0.025", "0.05"];
+const V3_FEES = [100, 500, 3000, 10000];
+
+const SLIPPAGE_BPS = 50n;
+const BPS_DENOMINATOR = 10000n;
+
+const AAVE_ABI = [
+  "function FLASHLOAN_PREMIUM_TOTAL() view returns (uint128)",
+];
+
+function describeError(error) {
+  return (
+    error?.shortMessage ||
+    error?.reason ||
+    error?.info?.error?.message ||
+    error?.message ||
+    String(error)
+  );
+}
+
+function minimumAfterSlippage(amountOut) {
+  return (
+    amountOut * (BPS_DENOMINATOR - SLIPPAGE_BPS)
+  ) / BPS_DENOMINATOR;
+}
+
+async function main() {
+  console.log("========== ARBITRUM FORK SIMULATION ==========");
+  console.log("Mode: LOCAL FORK ONLY");
+  console.log("No mainnet transactions will be submitted.");
+
+  if (process.env.FORK_ARBITRUM !== "true") {
+    throw new Error("FORK_ARBITRUM must be set to true.");
+  }
+
+  if (!process.env.ARBITRUM_RPC_URL) {
+    throw new Error("ARBITRUM_RPC_URL is required for the local fork.");
+  }
+
+  const provider = hre.ethers.provider;
+  const network = await provider.getNetwork();
+
+  if (network.chainId !== 42161n) {
+    throw new Error(`Expected fork chain 42161, got ${network.chainId}`);
+  }
+
+  const [owner] = await hre.ethers.getSigners();
+
+  if (!owner) {
+    throw new Error("Hardhat did not provide a local simulation signer.");
+  }
+
+  const blockNumber = await provider.getBlockNumber();
+  const forkBlock = await provider.getBlock(blockNumber);
+
+  if (!forkBlock) {
+    throw new Error(`Could not load fork block ${blockNumber}.`);
+  }
+
+  console.log("Fork chain:", network.chainId.toString());
+  console.log("Fork block:", blockNumber);
+  console.log("Local simulation account:", owner.address);
+
+  const aave = new ethers.Contract(
+    ADDRESSES.aavePool,
+    AAVE_ABI,
+    provider
+  );
+
+  const premiumBps = await aave.FLASHLOAN_PREMIUM_TOTAL();
+
+  console.log(
+    "Aave flash-loan premium:",
+    premiumBps.toString(),
+    "bps"
+  );
+
+  const candidates = [];
+  let successfulQuotes = 0;
+
+  for (const sizeText of SIZES) {
+    const amountIn = ethers.parseEther(sizeText);
+    let intermediateOut;
+
+    try {
+      intermediateOut = await quoteAlgebra(
+        provider,
+        ADDRESSES.camelotQuoter,
+        ADDRESSES.weth,
+        ADDRESSES.usdt0,
+        amountIn,
+        blockNumber
+      );
+    } catch (error) {
+      console.log(
+        `Camelot quote failed for ${sizeText} WETH:`,
+        describeError(error)
+      );
+      continue;
+    }
+
+    for (const fee of V3_FEES) {
+      try {
+        const finalOut = await quoteV3(
+          provider,
+          ADDRESSES.uniswapQuoter,
+          ADDRESSES.usdt0,
+          ADDRESSES.weth,
+          fee,
+          intermediateOut,
+          blockNumber
+        );
+
+        const premium =
+          (amountIn * premiumBps) / BPS_DENOMINATOR;
+
+        const surplus = finalOut - amountIn - premium;
+
+        candidates.push({
+          amountIn,
+          sizeText,
+          intermediateOut,
+          finalOut,
+          premium,
+          surplus,
+          fee,
+        });
+
+        successfulQuotes++;
+      } catch (error) {
+        // Fee tiers without a usable pool or quote are skipped.
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    throw new Error("No Camelot-to-Uniswap quotes completed.");
+  }
+
+  candidates.sort((a, b) =>
+    a.surplus > b.surplus
+      ? -1
+      : a.surplus < b.surplus
+        ? 1
+        : 0
+  );
+
+  const best = candidates[0];
+
+  console.log("Successful route quotes:", successfulQuotes);
+
+  console.log("\n========== BEST TESTED ROUTE ==========");
+  console.log("Route: Camelot Algebra -> Uniswap V3");
+  console.log("Borrow amount:", best.sizeText, "WETH");
+  console.log("Uniswap fee tier:", best.fee);
+
+  console.log(
+    "Expected WETH returned:",
+    ethers.formatEther(best.finalOut)
+  );
+
+  console.log(
+    "Aave premium:",
+    ethers.formatEther(best.premium),
+    "WETH"
+  );
+
+  console.log(
+    "Surplus before gas:",
+    ethers.formatEther(best.surplus),
+    "WETH"
+  );
+
+  const factory = await hre.ethers.getContractFactory(
+    "FlashArbExecutor",
+    owner
+  );
+
+  const executor = await factory.deploy(
+    ADDRESSES.aaveProvider,
+    owner.address
+  );
+
+  await executor.waitForDeployment();
+
+  console.log(
+    "\nLocal executor deployed:",
+    await executor.getAddress()
+  );
+
+  const params = {
+    leg1: {
+      kind: 2,
+      router: ADDRESSES.camelotRouter,
+      tokenOut: ADDRESSES.usdt0,
+      v3Fee: 0,
+      minAmountOut: minimumAfterSlippage(best.intermediateOut),
+    },
+
+    leg2: {
+      kind: 1,
+      router: ADDRESSES.uniswapRouter,
+      tokenOut: ADDRESSES.weth,
+      v3Fee: best.fee,
+      minAmountOut: minimumAfterSlippage(best.finalOut),
+    },
+
+    minProfit: 0n,
+    deadline: BigInt(forkBlock.timestamp + 3600),
+  };
+
+  console.log("\n========== FULL FLASH-LOAN SIMULATION ==========");
+  console.log(
+    "Minimum swap-output tolerance:",
+    Number(SLIPPAGE_BPS) / 100,
+    "%"
+  );
+
+  try {
+    const gasEstimate =
+      await executor.startArbitrage.estimateGas(
+        ADDRESSES.weth,
+        best.amountIn,
+        params
+      );
+
+    console.log("Full route simulation: SUCCESS");
+    console.log("Estimated gas units:", gasEstimate.toString());
+
+    console.log(
+      "This estimate includes the Aave flash loan and both swaps."
+    );
+  } catch (error) {
+    const reason = describeError(error);
+
+    console.error("Full route simulation: REVERTED");
+    console.error("Reason:", reason);
+
+    throw new Error(
+      `Full flash-loan simulation reverted: ${reason}`
+    );
+  }
+
+  console.log("\nNo transaction was sent to Arbitrum mainnet.");
+
+  console.log(
+    "The executor and simulated state changes existed only on the local fork."
+  );
+}
+
+main().catch((error) => {
+  console.error(
+    "Fork simulation failed:",
+    describeError(error)
+  );
+
+  process.exitCode = 1;
+});
