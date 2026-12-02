@@ -1,3 +1,4 @@
+
 name: Arbitrum Mainnet Cross-DEX Discovery
 
 on:
@@ -24,16 +25,5 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Validate RPC secret
-        env:
-          ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
-        run: |
-          if [ -z "$ARBITRUM_RPC_URL" ]; then
-            echo "ARBITRUM_RPC_URL secret is missing."
-            exit 1
-          fi
-
       - name: Run read-only cross-DEX discovery
-        env:
-          ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
         run: npm run discover:mainnet
