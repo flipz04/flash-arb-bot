@@ -1,0 +1,55 @@
+
+name: Five-minute paper trading
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flash-arb-paper-trading
+  cancel-in-progress: true
+
+jobs:
+  paper-trading:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile Solidity
+        run: npm run compile
+
+      - name: Run contract tests
+        run: npm test
+
+      - name: Run five-minute paper-trading test
+        env:
+          ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
+          CONTRACT_ADDRESS: "0x54DF15269dE9a0A6865eA56f557b5653CD6E4E8B"
+          DRY_RUN: "true"
+          AAVE_FLASH_LOAN_PREMIUM_BPS: "5"
+          MIN_PROFIT_USD: "0.05"
+          MIN_PROFIT_BUFFER_BPS: "5000"
+          SLIPPAGE_BPS: "50"
+          GAS_LIMIT_ESTIMATE: "700000"
+          GAS_PRICE_BUFFER_PCT: "20"
+        run: node bot/paper-trader.js
+
+      - name: Save paper-trading summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: five-minute-paper-trading-summary
+          path: paper-trading-summary.json
+          if-no-files-found: warn
