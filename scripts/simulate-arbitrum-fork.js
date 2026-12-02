@@ -7,14 +7,14 @@ const ADDRESSES = {
   aaveProvider: "0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb",
   aavePool: "0x794a61358d6845594f94dc1db02a252b5b4814ad",
   weth: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
-  usdt0: "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+  arb: "0x912ce59144191c1204e64559fe8253a0e49e6548",
   camelotQuoter: "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
   camelotRouter: "0x1F721E2E82F6676FCE4eA07A5958cF098D339e18",
   uniswapQuoter: "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
   uniswapRouter: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
 };
 
-const SIZES = ["0.001", "0.005", "0.01", "0.025", "0.05"];
+const SIZES = ["0.00025"];
 const V3_FEES = [100, 500, 3000, 10000];
 
 const SLIPPAGE_BPS = 50n;
@@ -41,8 +41,10 @@ function minimumAfterSlippage(amountOut) {
 }
 
 async function main() {
-  console.log("========== ARBITRUM FORK SIMULATION ==========");
+  console.log("========== ARBITRUM ARB FORK SIMULATION ==========");
   console.log("Mode: LOCAL FORK ONLY");
+  console.log("Route: WETH -> ARB -> WETH");
+  console.log("DEX path: Camelot Algebra -> Uniswap V3");
   console.log("No mainnet transactions will be submitted.");
 
   if (process.env.FORK_ARBITRUM !== "true") {
@@ -60,7 +62,6 @@ async function main() {
     throw new Error(`Expected fork chain 42161, got ${network.chainId}`);
   }
 
-  // Advance the local fork one block before reading historical contracts.
   await provider.send("hardhat_mine", ["0x1"]);
   console.log("Mined one local fork block.");
 
@@ -107,9 +108,15 @@ async function main() {
         provider,
         ADDRESSES.camelotQuoter,
         ADDRESSES.weth,
-        ADDRESSES.usdt0,
+        ADDRESSES.arb,
         amountIn,
         blockNumber
+      );
+
+      console.log(
+        `Camelot quote for ${sizeText} WETH:`,
+        ethers.formatUnits(intermediateOut, 18),
+        "ARB"
       );
     } catch (error) {
       console.log(
@@ -124,7 +131,7 @@ async function main() {
         const finalOut = await quoteV3(
           provider,
           ADDRESSES.uniswapQuoter,
-          ADDRESSES.usdt0,
+          ADDRESSES.arb,
           ADDRESSES.weth,
           fee,
           intermediateOut,
@@ -148,13 +155,16 @@ async function main() {
 
         successfulQuotes++;
       } catch (error) {
-        // Fee tiers without a usable pool or quote are skipped.
+        console.log(
+          `Uniswap quote failed at fee ${fee}:`,
+          describeError(error)
+        );
       }
     }
   }
 
   if (candidates.length === 0) {
-    throw new Error("No Camelot-to-Uniswap quotes completed.");
+    throw new Error("No Camelot-to-Uniswap ARB quotes completed.");
   }
 
   candidates.sort((a, b) =>
@@ -167,29 +177,15 @@ async function main() {
 
   const best = candidates[0];
 
+  console.log("\n========== BEST ARB ROUTE ==========");
   console.log("Successful route quotes:", successfulQuotes);
-
-  console.log("\n========== BEST TESTED ROUTE ==========");
   console.log("Route: Camelot Algebra -> Uniswap V3");
   console.log("Borrow amount:", best.sizeText, "WETH");
+  console.log("ARB received:", ethers.formatUnits(best.intermediateOut, 18));
   console.log("Uniswap fee tier:", best.fee);
-
-  console.log(
-    "Expected WETH returned:",
-    ethers.formatEther(best.finalOut)
-  );
-
-  console.log(
-    "Aave premium:",
-    ethers.formatEther(best.premium),
-    "WETH"
-  );
-
-  console.log(
-    "Surplus before gas:",
-    ethers.formatEther(best.surplus),
-    "WETH"
-  );
+  console.log("Expected WETH returned:", ethers.formatEther(best.finalOut));
+  console.log("Aave premium:", ethers.formatEther(best.premium), "WETH");
+  console.log("Surplus before gas:", ethers.formatEther(best.surplus), "WETH");
 
   const factory = await hre.ethers.getContractFactory(
     "FlashArbExecutor",
@@ -212,7 +208,7 @@ async function main() {
     leg1: {
       kind: 2,
       router: ADDRESSES.camelotRouter,
-      tokenOut: ADDRESSES.usdt0,
+      tokenOut: ADDRESSES.arb,
       v3Fee: 0,
       minAmountOut: minimumAfterSlippage(best.intermediateOut),
     },
@@ -246,9 +242,8 @@ async function main() {
 
     console.log("Full route simulation: SUCCESS");
     console.log("Estimated gas units:", gasEstimate.toString());
-
     console.log(
-      "This estimate includes the Aave flash loan and both swaps."
+      "Estimate includes the Aave flash loan and both swaps."
     );
   } catch (error) {
     const reason = describeError(error);
@@ -262,17 +257,10 @@ async function main() {
   }
 
   console.log("\nNo transaction was sent to Arbitrum mainnet.");
-
-  console.log(
-    "The executor and simulated state changes existed only on the local fork."
-  );
+  console.log("All simulated state changes remained on the local fork.");
 }
 
 main().catch((error) => {
-  console.error(
-    "Fork simulation failed:",
-    describeError(error)
-  );
-
+  console.error("Fork simulation failed:", describeError(error));
   process.exitCode = 1;
 });
