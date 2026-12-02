@@ -1,4 +1,3 @@
-
 const { ethers } = require("ethers");
 const { quoteV3, quoteAlgebra } = require("./prices");
 
@@ -68,7 +67,6 @@ const ERC20_ABI = [
 
 const AAVE_ABI = [
   "function FLASHLOAN_PREMIUM_TOTAL() view returns (uint128)",
-  "function getReserveData(address asset) view returns (tuple(uint256 configuration,uint128 liquidityIndex,uint128 currentLiquidityRate,uint128 variableBorrowIndex,uint128 currentVariableBorrowRate,uint128 lastUpdateTimestamp,uint16 id,address aTokenAddress,address stableDebtTokenAddress,address variableDebtTokenAddress,address interestRateStrategyAddress,uint128 accruedToTreasury,uint128 unbacked,uint128 isolationModeTotalDebt))",
 ];
 
 function mapWithLimit(items, limit, mapper) {
@@ -78,9 +76,7 @@ function mapWithLimit(items, limit, mapper) {
   async function worker() {
     while (true) {
       const index = nextIndex++;
-
       if (index >= items.length) return;
-
       results[index] = await mapper(items[index], index);
     }
   }
@@ -118,9 +114,7 @@ async function verifyToken(provider, token) {
   ]);
 
   if (symbol !== token.symbol) {
-    throw new Error(
-      `${token.symbol} symbol mismatch: ${symbol}`
-    );
+    throw new Error(`${token.symbol} symbol mismatch: ${symbol}`);
   }
 
   if (Number(decimals) !== token.decimals) {
@@ -129,17 +123,11 @@ async function verifyToken(provider, token) {
     );
   }
 
-  console.log(
-    `  Token verified: ${symbol}, ${decimals} decimals`
-  );
+  console.log(`  Token verified: ${symbol}, ${decimals} decimals`);
 }
 
 async function verifyVenue(provider, venue) {
-  await requireCode(
-    provider,
-    venue.quoter,
-    `${venue.name} quoter`
-  );
+  await requireCode(provider, venue.quoter, `${venue.name} quoter`);
 }
 
 async function safeQuote(
@@ -150,17 +138,17 @@ async function safeQuote(
   amountIn,
   fee,
   blockTag,
-  stats
+  stats,
+  legType
 ) {
   try {
     let amountOut;
 
+    // These argument orders match bot/prices.js exactly.
     if (venue.type === "ALGEBRA") {
       amountOut = await quoteAlgebra(
         provider,
-        {
-          quoter: venue.quoter,
-        },
+        venue.quoter,
         tokenIn,
         tokenOut,
         amountIn,
@@ -169,12 +157,10 @@ async function safeQuote(
     } else {
       amountOut = await quoteV3(
         provider,
-        {
-          quoter: venue.quoter,
-          fee,
-        },
+        venue.quoter,
         tokenIn,
         tokenOut,
+        fee,
         amountIn,
         blockTag
       );
@@ -187,6 +173,12 @@ async function safeQuote(
     return amountOut;
   } catch (error) {
     stats.failedQuotes++;
+
+    if (legType === "first") {
+      stats.firstLegFailedQuotes++;
+    } else {
+      stats.secondLegFailedQuotes++;
+    }
 
     if (stats.failedQuotes <= 15) {
       console.log(
@@ -248,15 +240,13 @@ async function scanToken({
           size.value,
           leg.fee,
           blockTag,
-          stats
+          stats,
+          "first"
         );
 
         if (!amountOut) return null;
 
-        return {
-          leg,
-          amountOut,
-        };
+        return { leg, amountOut };
       }
     );
 
@@ -289,17 +279,19 @@ async function scanToken({
           route.intermediateAmount,
           route.secondLeg.fee,
           blockTag,
-          stats
+          stats,
+          "second"
         );
 
         if (!finalAmount) return;
 
+        stats.completedRoundTrips++;
+
         const premium =
           (route.size.value * premiumBps) / BPS;
 
-        const surplus = finalAmount -
-          route.size.value -
-          premium;
+        const surplus =
+          finalAmount - route.size.value - premium;
 
         const result = {
           pair: token.symbol,
@@ -328,9 +320,7 @@ async function scanToken({
   console.log(`\nBest ${token.symbol} route:`);
 
   if (bestRoute) {
-    console.log(
-      `${bestRoute.firstDex} -> ${bestRoute.secondDex}`
-    );
+    console.log(`${bestRoute.firstDex} -> ${bestRoute.secondDex}`);
     console.log(`Size: ${bestRoute.size} WETH`);
     console.log(`Returned: ${bestRoute.returnedWeth} WETH`);
     console.log(`Aave premium: ${bestRoute.premiumWeth} WETH`);
@@ -359,7 +349,6 @@ async function main() {
   }
 
   const provider = new ethers.JsonRpcProvider(rpcUrl);
-
   const network = await provider.getNetwork();
 
   if (network.chainId !== CHAIN_ID) {
@@ -375,7 +364,10 @@ async function main() {
   const stats = {
     firstLegQuoteAttempts: 0,
     secondLegQuoteAttempts: 0,
+    firstLegFailedQuotes: 0,
+    secondLegFailedQuotes: 0,
     failedQuotes: 0,
+    completedRoundTrips: 0,
     positiveRoutes: 0,
   };
 
@@ -390,9 +382,7 @@ async function main() {
   console.log("\n========== VERIFYING VENUES ==========");
 
   await Promise.all(
-    VENUES.map((venue) =>
-      verifyVenue(provider, venue)
-    )
+    VENUES.map((venue) => verifyVenue(provider, venue))
   );
 
   console.log("\n========== VERIFYING AAVE ==========");
@@ -405,8 +395,7 @@ async function main() {
     provider
   );
 
-  const premiumBps =
-    await aave.FLASHLOAN_PREMIUM_TOTAL();
+  const premiumBps = await aave.FLASHLOAN_PREMIUM_TOTAL();
 
   console.log(`Aave premium: ${premiumBps} bps`);
 
@@ -435,23 +424,22 @@ async function main() {
   console.log(
     `First-leg quote attempts: ${stats.firstLegQuoteAttempts}`
   );
-
   console.log(
     `Second-leg quote attempts: ${stats.secondLegQuoteAttempts}`
   );
-
   console.log(
-    `Completed round trips: ${
-      stats.secondLegQuoteAttempts - stats.failedQuotes
-    }`
+    `Completed round trips: ${stats.completedRoundTrips}`
   );
-
-  console.log(`Failed quote calls: ${stats.failedQuotes}`);
-
+  console.log(
+    `First-leg failures: ${stats.firstLegFailedQuotes}`
+  );
+  console.log(
+    `Second-leg failures: ${stats.secondLegFailedQuotes}`
+  );
+  console.log(`Total failed quote calls: ${stats.failedQuotes}`);
   console.log(
     `Positive after Aave premium: ${stats.positiveRoutes}`
   );
-
   console.log(
     `Scan duration: ${((Date.now() - startedAt) / 1000).toFixed(1)} seconds`
   );
@@ -459,9 +447,7 @@ async function main() {
   console.log("\nBest routes:");
 
   for (const result of results.filter(Boolean)) {
-    console.log(
-      `${result.pair}: ${result.surplusWeth} WETH`
-    );
+    console.log(`${result.pair}: ${result.surplusWeth} WETH`);
   }
 
   console.log("\nGas is not included in these results.");
