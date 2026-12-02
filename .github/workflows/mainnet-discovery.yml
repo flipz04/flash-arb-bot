@@ -26,4 +26,6 @@ jobs:
         run: npm ci
 
       - name: Run read-only cross-DEX discovery
+        env:
+          ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
         run: npm run discover:mainnet
