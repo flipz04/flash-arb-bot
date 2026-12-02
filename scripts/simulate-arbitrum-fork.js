@@ -1,7 +1,7 @@
 
 const hre = require("hardhat");
 const { ethers } = require("ethers");
-const { quoteV3, quoteAlgebra } = require("../bot/prices");
+const { quoteMany } = require("../bot/prices");
 const { TOKEN_CANDIDATES } = require("../bot/bot/arbitrum-universe");
 
 const ADDRESSES = {
@@ -29,8 +29,8 @@ const SLIPPAGE_BPS = 30n;
 
 const MAX_SIMULATIONS = 12;
 const SIMULATION_CONCURRENCY = 3;
-const QUOTE_CONCURRENCY = 10;
-const PROGRESS_INTERVAL = 50;
+const BATCH_CONCURRENCY = 3;
+const MULTICALL_BATCH_SIZE = 80;
 
 const UNISWAP_FEES = [100, 500, 3000, 10000];
 
@@ -38,6 +38,7 @@ const DEXES = [
   {
     name: "CAMELOT",
     kind: 2,
+    quoteKind: "ALGEBRA",
     router: ADDRESSES.camelotRouter,
     quoter: ADDRESSES.camelotQuoter,
     fees: [null],
@@ -45,6 +46,7 @@ const DEXES = [
   {
     name: "UNISWAP",
     kind: 1,
+    quoteKind: "V3",
     router: ADDRESSES.uniswapRouter,
     quoter: ADDRESSES.uniswapQuoter,
     fees: UNISWAP_FEES,
@@ -65,16 +67,12 @@ function minimumOut(amount) {
   return amount * (BPS - SLIPPAGE_BPS) / BPS;
 }
 
-function getTokenInfoContract(provider, token) {
-  return new ethers.Contract(
+async function getTokenInfo(provider, token) {
+  const contract = new ethers.Contract(
     token.address,
     ERC20_ABI,
     provider
   );
-}
-
-async function getTokenInfo(provider, token) {
-  const contract = getTokenInfoContract(provider, token);
 
   const [decimals, symbol] = await Promise.all([
     contract.decimals(),
@@ -88,8 +86,6 @@ async function getTokenInfo(provider, token) {
   };
 }
 
-// Bounded concurrency keeps RPC work parallel without
-// sending an unlimited number of simultaneous requests.
 async function mapLimit(items, limit, worker) {
   const results = new Array(items.length);
   let nextIndex = 0;
@@ -118,27 +114,34 @@ async function mapLimit(items, limit, worker) {
   return results;
 }
 
-function quoteCacheKey(
+function chunkArray(items, size) {
+  const chunks = [];
+
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+
+  return chunks;
+}
+
+function makeQuoteRequest(
   dex,
   tokenIn,
   tokenOut,
   amountIn,
-  fee,
-  blockNumber
+  fee
 ) {
-  return [
-    dex.name,
-    dex.quoter.toLowerCase(),
-    tokenIn.toLowerCase(),
-    tokenOut.toLowerCase(),
-    amountIn.toString(),
-    fee ?? 0,
-    blockNumber,
-  ].join(":");
+  return {
+    kind: dex.quoteKind,
+    quoter: dex.quoter,
+    tokenIn,
+    tokenOut,
+    amountIn,
+    ...(dex.quoteKind === "V3" ? { fee } : {}),
+  };
 }
 
 async function getActiveBorrowAssets(
-  provider,
   aave,
   tokenInfoByAddress
 ) {
@@ -165,12 +168,7 @@ async function getActiveBorrowAssets(
         const isPaused = ((data >> 60n) & 1n) === 1n;
         const flashLoanEnabled = ((data >> 63n) & 1n) === 1n;
 
-        if (
-          !isActive ||
-          isFrozen ||
-          isPaused ||
-          !flashLoanEnabled
-        ) {
+        if (!isActive || isFrozen || isPaused || !flashLoanEnabled) {
           return null;
         }
 
@@ -183,7 +181,6 @@ async function getActiveBorrowAssets(
         }
 
         console.log("Aave reserve available:", info.symbol);
-
         return info;
       } catch (error) {
         console.log(
@@ -198,37 +195,6 @@ async function getActiveBorrowAssets(
   );
 
   return results.filter(Boolean);
-}
-
-async function quoteRoute(
-  provider,
-  dex,
-  tokenIn,
-  tokenOut,
-  amountIn,
-  fee,
-  blockNumber
-) {
-  if (dex.name === "CAMELOT") {
-    return quoteAlgebra(
-      provider,
-      dex.quoter,
-      tokenIn,
-      tokenOut,
-      amountIn,
-      blockNumber
-    );
-  }
-
-  return quoteV3(
-    provider,
-    dex.quoter,
-    tokenIn,
-    tokenOut,
-    fee,
-    amountIn,
-    blockNumber
-  );
 }
 
 function makeLeg(dex, tokenOut, fee, quotedAmount) {
@@ -261,13 +227,55 @@ function buildParams(candidate, timestamp, minProfit = 0n) {
 }
 
 function premiumFor(amount, premiumBps) {
-  return (
-    amount * premiumBps + BPS / 2n
-  ) / BPS;
+  return (amount * premiumBps + BPS / 2n) / BPS;
 }
 
 function profitBps(amount, surplus) {
   return surplus * BPS / amount;
+}
+
+async function executeQuoteBatches(
+  provider,
+  tasks,
+  requestBuilder,
+  blockNumber,
+  label
+) {
+  if (tasks.length === 0) {
+    return [];
+  }
+
+  const batches = chunkArray(tasks, MULTICALL_BATCH_SIZE);
+  let completed = 0;
+
+  console.log(`${label} tasks:`, tasks.length);
+  console.log(`${label} Multicall batches:`, batches.length);
+
+  const batchResults = await mapLimit(
+    batches,
+    BATCH_CONCURRENCY,
+    async (batch, batchIndex) => {
+      const requests = batch.map(requestBuilder);
+
+      const results = await quoteMany(
+        provider,
+        requests,
+        blockNumber,
+        MULTICALL_BATCH_SIZE
+      );
+
+      completed++;
+
+      console.log(
+        `${label} batch ${completed}/${batches.length}:`,
+        `${batch.length} quotes`
+      );
+
+      return results;
+    }
+  );
+
+  return batchResults.flat();
 }
 
 async function discoverRoutes(
@@ -277,50 +285,9 @@ async function discoverRoutes(
   blockNumber,
   premiumBps
 ) {
-  const quoteCache = new Map();
-
-  let quoteFailures = 0;
-  let completedQuotes = 0;
-
   const startedAt = Date.now();
+  let quoteFailures = 0;
 
-  async function cachedQuote(
-    dex,
-    tokenIn,
-    tokenOut,
-    amountIn,
-    fee
-  ) {
-    const key = quoteCacheKey(
-      dex,
-      tokenIn,
-      tokenOut,
-      amountIn,
-      fee,
-      blockNumber
-    );
-
-    if (!quoteCache.has(key)) {
-      const pending = quoteRoute(
-        provider,
-        dex,
-        tokenIn,
-        tokenOut,
-        amountIn,
-        fee,
-        blockNumber
-      ).catch(error => {
-        quoteCache.delete(key);
-        throw error;
-      });
-
-      quoteCache.set(key, pending);
-    }
-
-    return quoteCache.get(key);
-  }
-
-  // Build the complete first-leg task list.
   const firstLegTasks = [];
 
   for (const borrowToken of borrowTokens) {
@@ -330,10 +297,7 @@ async function discoverRoutes(
         borrowToken.decimals
       );
 
-      const premium = premiumFor(
-        amountIn,
-        premiumBps
-      );
+      const premium = premiumFor(amountIn, premiumBps);
 
       for (const intermediate of allTokens) {
         if (
@@ -360,53 +324,41 @@ async function discoverRoutes(
     }
   }
 
-  console.log("First-leg quotes:", firstLegTasks.length);
-  console.log("Quote concurrency:", QUOTE_CONCURRENCY);
+  console.log("\nFIRST-LEG QUOTES");
+  console.log("------------------------------");
 
-  const firstLegResults = await mapLimit(
+  const firstLegQuotes = await executeQuoteBatches(
+    provider,
     firstLegTasks,
-    QUOTE_CONCURRENCY,
-    async task => {
-      try {
-        const intermediateOut = await cachedQuote(
-          task.dex,
-          task.borrowToken.address,
-          task.intermediate.address,
-          task.amountIn,
-          task.fee
-        );
-
-        return intermediateOut > 0n
-          ? { ...task, intermediateOut }
-          : null;
-      } catch {
-        quoteFailures++;
-        return null;
-      } finally {
-        completedQuotes++;
-
-        if (completedQuotes % PROGRESS_INTERVAL === 0) {
-          const elapsed = (
-            (Date.now() - startedAt) / 1000
-          ).toFixed(1);
-
-          console.log(
-            "First-leg progress:",
-            completedQuotes,
-            "/",
-            firstLegTasks.length,
-            "| elapsed:",
-            elapsed,
-            "s"
-          );
-        }
-      }
-    }
+    task => makeQuoteRequest(
+      task.dex,
+      task.borrowToken.address,
+      task.intermediate.address,
+      task.amountIn,
+      task.fee
+    ),
+    blockNumber,
+    "First-leg"
   );
 
-  const validFirstLegs = firstLegResults.filter(Boolean);
+  const validFirstLegs = [];
 
-  // Only successful first-leg quotes get second-leg tasks.
+  for (let i = 0; i < firstLegTasks.length; i++) {
+    const amountOut = firstLegQuotes[i];
+
+    if (amountOut === null || amountOut === undefined || amountOut <= 0n) {
+      quoteFailures++;
+      continue;
+    }
+
+    validFirstLegs.push({
+      ...firstLegTasks[i],
+      intermediateOut: amountOut,
+    });
+  }
+
+  console.log("Valid first legs:", validFirstLegs.length);
+
   const secondLegTasks = [];
 
   for (const first of validFirstLegs) {
@@ -421,87 +373,64 @@ async function discoverRoutes(
     }
   }
 
-  console.log("Valid first legs:", validFirstLegs.length);
-  console.log("Second-leg quotes:", secondLegTasks.length);
+  console.log("\nSECOND-LEG QUOTES");
+  console.log("------------------------------");
 
-  completedQuotes = 0;
-
-  const secondLegResults = await mapLimit(
+  const secondLegQuotes = await executeQuoteBatches(
+    provider,
     secondLegTasks,
-    QUOTE_CONCURRENCY,
-    async task => {
-      const { first, dex, fee } = task;
-
-      try {
-        const finalOut = await cachedQuote(
-          dex,
-          first.intermediate.address,
-          first.borrowToken.address,
-          first.intermediateOut,
-          fee
-        );
-
-        if (finalOut <= 0n) {
-          return null;
-        }
-
-        const surplus =
-          finalOut -
-          first.amountIn -
-          first.premium;
-
-        if (surplus <= 0n) {
-          return null;
-        }
-
-        return {
-          borrowToken: first.borrowToken,
-          intermediate: first.intermediate,
-          amountIn: first.amountIn,
-          sizeText: first.sizeText,
-          intermediateOut: first.intermediateOut,
-          finalOut,
-          premium: first.premium,
-          surplus,
-          profitBps: profitBps(
-            first.amountIn,
-            surplus
-          ),
-          first: {
-            dex: first.dex,
-            fee: first.fee,
-          },
-          second: {
-            dex,
-            fee,
-          },
-        };
-      } catch {
-        quoteFailures++;
-        return null;
-      } finally {
-        completedQuotes++;
-
-        if (completedQuotes % PROGRESS_INTERVAL === 0) {
-          const elapsed = (
-            (Date.now() - startedAt) / 1000
-          ).toFixed(1);
-
-          console.log(
-            "Second-leg progress:",
-            completedQuotes,
-            "/",
-            secondLegTasks.length,
-            "| elapsed:",
-            elapsed,
-            "s"
-          );
-        }
-      }
-    }
+    task => makeQuoteRequest(
+      task.dex,
+      task.first.intermediate.address,
+      task.first.borrowToken.address,
+      task.first.intermediateOut,
+      task.fee
+    ),
+    blockNumber,
+    "Second-leg"
   );
 
-  const candidates = secondLegResults.filter(Boolean);
+  const candidates = [];
+
+  for (let i = 0; i < secondLegTasks.length; i++) {
+    const finalOut = secondLegQuotes[i];
+
+    if (finalOut === null || finalOut === undefined || finalOut <= 0n) {
+      quoteFailures++;
+      continue;
+    }
+
+    const { first, dex, fee } = secondLegTasks[i];
+
+    const surplus =
+      finalOut -
+      first.amountIn -
+      first.premium;
+
+    if (surplus <= 0n) {
+      continue;
+    }
+
+    candidates.push({
+      borrowToken: first.borrowToken,
+      intermediate: first.intermediate,
+      amountIn: first.amountIn,
+      sizeText: first.sizeText,
+      intermediateOut: first.intermediateOut,
+      finalOut,
+      premium: first.premium,
+      surplus,
+      profitBps: profitBps(first.amountIn, surplus),
+      first: {
+        dex: first.dex,
+        fee: first.fee,
+      },
+      second: {
+        dex,
+        fee,
+      },
+    });
+  }
 
   candidates.sort((a, b) => {
     if (a.profitBps > b.profitBps) return -1;
@@ -509,17 +438,13 @@ async function discoverRoutes(
     return 0;
   });
 
-  const totalTasks =
-    firstLegTasks.length + secondLegTasks.length;
-
   console.log("\nQUOTE EFFICIENCY");
   console.log("------------------------------");
-  console.log("Unique quote requests:", quoteCache.size);
-  console.log(
-    "Cache reuse estimate:",
-    Math.max(0, totalTasks - quoteCache.size)
-  );
+  console.log("First-leg tasks:", firstLegTasks.length);
+  console.log("Second-leg tasks:", secondLegTasks.length);
+  console.log("Total quote tasks:", firstLegTasks.length + secondLegTasks.length);
   console.log("Quote failures:", quoteFailures);
+  console.log("Positive-gross candidates:", candidates.length);
   console.log(
     "Discovery elapsed:",
     ((Date.now() - startedAt) / 1000).toFixed(1),
@@ -562,8 +487,6 @@ async function simulateCandidate(
     0n
   );
 
-  // estimateGas performs an execution simulation and detects reverts.
-  // A separate staticCall would repeat the same simulation.
   const gasEstimate = await executor.startArbitrage.estimateGas(
     candidate.borrowToken.address,
     candidate.amountIn,
@@ -582,25 +505,21 @@ async function main() {
   console.log("========================================");
 
   console.log("LOCAL FORK ONLY — no mainnet transaction.");
-  console.log("Quote concurrency:", QUOTE_CONCURRENCY);
+  console.log("Multicall batch size:", MULTICALL_BATCH_SIZE);
+  console.log("Batch concurrency:", BATCH_CONCURRENCY);
   console.log("Simulation concurrency:", SIMULATION_CONCURRENCY);
   console.log("Maximum full simulations:", MAX_SIMULATIONS);
 
   if (process.env.FORK_ARBITRUM !== "true") {
-    throw new Error(
-      "FORK_ARBITRUM must be set to true."
-    );
+    throw new Error("FORK_ARBITRUM must be set to true.");
   }
 
   if (!process.env.ARBITRUM_RPC_URL) {
-    throw new Error(
-      "ARBITRUM_RPC_URL is required."
-    );
+    throw new Error("ARBITRUM_RPC_URL is required.");
   }
 
   const provider = hre.ethers.provider;
 
-  // Retained from the previous fork configuration workaround.
   await provider.send("hardhat_mine", ["0x1"]);
 
   const network = await provider.getNetwork();
@@ -614,9 +533,7 @@ async function main() {
   const [owner] = await hre.ethers.getSigners();
 
   if (!owner) {
-    throw new Error(
-      "No local Hardhat signer available."
-    );
+    throw new Error("No local Hardhat signer available.");
   }
 
   const blockNumber = await provider.getBlockNumber();
@@ -635,8 +552,7 @@ async function main() {
     provider
   );
 
-  const premiumBps =
-    await aave.FLASHLOAN_PREMIUM_TOTAL();
+  const premiumBps = await aave.FLASHLOAN_PREMIUM_TOTAL();
 
   console.log(
     "Aave flash-loan premium:",
@@ -644,7 +560,6 @@ async function main() {
     "bps"
   );
 
-  // Load token metadata concurrently instead of serially.
   const tokenResults = await mapLimit(
     TOKEN_CANDIDATES,
     10,
@@ -673,7 +588,6 @@ async function main() {
   );
 
   const borrowTokens = await getActiveBorrowAssets(
-    provider,
     aave,
     tokenInfoByAddress
   );
@@ -684,15 +598,8 @@ async function main() {
     );
   }
 
-  console.log(
-    "\nEligible borrowing assets:",
-    borrowTokens.length
-  );
-
-  console.log(
-    "Intermediate tokens:",
-    allTokens.length
-  );
+  console.log("\nEligible borrowing assets:", borrowTokens.length);
+  console.log("Intermediate tokens:", allTokens.length);
 
   const {
     candidates,
@@ -709,17 +616,11 @@ async function main() {
   console.log(" QUOTE DISCOVERY RESULTS");
   console.log("========================================");
 
-  console.log(
-    "Positive-gross candidates:",
-    candidates.length
-  );
-
+  console.log("Positive-gross candidates:", candidates.length);
   console.log("Failed quotes:", quoteFailures);
 
   if (candidates.length === 0) {
-    console.log(
-      "\nRESULT: No positive-gross routes found."
-    );
+    console.log("\nRESULT: No positive-gross routes found.");
     return;
   }
 
@@ -729,11 +630,10 @@ async function main() {
     console.log(describeCandidate(candidate));
   }
 
-  const factory =
-    await hre.ethers.getContractFactory(
-      "FlashArbExecutor",
-      owner
-    );
+  const factory = await hre.ethers.getContractFactory(
+    "FlashArbExecutor",
+    owner
+  );
 
   const executor = await factory.deploy(
     ADDRESSES.aaveProvider,
@@ -757,8 +657,6 @@ async function main() {
     `Testing ${toTest.length} candidates with concurrency ${SIMULATION_CONCURRENCY}`
   );
 
-  // estimateGas calls are read-only simulations, so these can
-  // run concurrently against the same local fork state.
   const simulationResults = await mapLimit(
     toTest,
     SIMULATION_CONCURRENCY,
@@ -776,10 +674,7 @@ async function main() {
         );
 
         console.log("SIMULATION PASSED");
-        console.log(
-          "Estimated gas:",
-          result.gasEstimate.toString()
-        );
+        console.log("Estimated gas:", result.gasEstimate.toString());
 
         return result;
       } catch (error) {
@@ -797,15 +692,8 @@ async function main() {
   console.log(" FINAL RESULTS");
   console.log("========================================");
 
-  console.log(
-    "Candidates simulated:",
-    toTest.length
-  );
-
-  console.log(
-    "Successful fork simulations:",
-    passed.length
-  );
+  console.log("Candidates simulated:", toTest.length);
+  console.log("Successful fork simulations:", passed.length);
 
   if (passed.length === 0) {
     console.log(
@@ -815,30 +703,16 @@ async function main() {
   }
 
   passed.sort((a, b) => {
-    if (
-      a.candidate.profitBps >
-      b.candidate.profitBps
-    ) return -1;
-
-    if (
-      a.candidate.profitBps <
-      b.candidate.profitBps
-    ) return 1;
-
+    if (a.candidate.profitBps > b.candidate.profitBps) return -1;
+    if (a.candidate.profitBps < b.candidate.profitBps) return 1;
     return 0;
   });
 
   console.log("\nSUCCESSFUL ROUTES");
 
   for (const item of passed) {
-    console.log(
-      describeCandidate(item.candidate)
-    );
-
-    console.log(
-      "Estimated gas:",
-      item.gasEstimate.toString()
-    );
+    console.log(describeCandidate(item.candidate));
+    console.log("Estimated gas:", item.gasEstimate.toString());
   }
 
   console.log(
@@ -855,10 +729,6 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error(
-    "\nSCANNER FAILED:",
-    errorMessage(error)
-  );
-
+  console.error("\nSCANNER FAILED:", errorMessage(error));
   process.exitCode = 1;
 });
