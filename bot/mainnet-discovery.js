@@ -1,4 +1,3 @@
-
 const { ethers } = require("ethers");
 const { quoteMany } = require("./prices");
 
@@ -319,8 +318,9 @@ async function scanPair(
         stats.successfulQuotes++;
         stats.completedRoutes++;
 
+        // Aave premium uses half-up rounding.
         const premium =
-          (size.amount * premiumBps) / BPS;
+          (size.amount * premiumBps + BPS / 2n) / BPS;
 
         const surplus =
           finalAmount -
