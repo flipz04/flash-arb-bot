@@ -1,3 +1,4 @@
+
 require("@nomicfoundation/hardhat-toolbox");
 require("dotenv").config();
 
@@ -16,11 +17,21 @@ const hardhatNetwork = {
 
 if (FORK_ARBITRUM === "true") {
   if (!ARBITRUM_RPC_URL) {
-    throw new Error("FORK_ARBITRUM=true requires ARBITRUM_RPC_URL");
+    throw new Error(
+      "FORK_ARBITRUM=true requires ARBITRUM_RPC_URL"
+    );
   }
 
   hardhatNetwork.forking = {
     url: ARBITRUM_RPC_URL,
+  };
+
+  hardhatNetwork.chains = {
+    42161: {
+      hardforkHistory: {
+        cancun: 0,
+      },
+    },
   };
 }
 
@@ -35,13 +46,16 @@ module.exports = {
       },
     },
   },
+
   networks: {
     hardhat: hardhatNetwork,
+
     arbitrum: {
       url: ARBITRUM_RPC_URL || "",
       accounts,
       chainId: 42161,
     },
+
     arbitrumSepolia: {
       url: ARBITRUM_SEPOLIA_RPC_URL || "",
       accounts,
