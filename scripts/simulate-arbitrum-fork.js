@@ -1,3 +1,4 @@
+
 const hre = require("hardhat");
 const { ethers } = require("ethers");
 const { quoteV3, quoteAlgebra } = require("../bot/prices");
@@ -58,6 +59,10 @@ async function main() {
   if (network.chainId !== 42161n) {
     throw new Error(`Expected fork chain 42161, got ${network.chainId}`);
   }
+
+  // Advance the local fork one block before reading historical contracts.
+  await provider.send("hardhat_mine", ["0x1"]);
+  console.log("Mined one local fork block.");
 
   const [owner] = await hre.ethers.getSigners();
 
