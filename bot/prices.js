@@ -1,8 +1,11 @@
-
 const { ethers } = require("ethers");
 
 const MULTICALL3_ADDRESS =
   "0xca11bde05977b3631167028862be2a173976ca11";
+
+const MULTICALL_TIMEOUT_MS = 10_000;
+const INDIVIDUAL_TIMEOUT_MS = 8_000;
+const FALLBACK_CONCURRENCY = 4;
 
 const MULTICALL3_ABI = [
   "function aggregate3((address target,bool allowFailure,bytes callData)[] calls) payable returns ((bool success,bytes returnData)[] returnData)",
@@ -21,6 +24,20 @@ const ALGEBRA_INTERFACE = new ethers.Interface(ALGEBRA_QUOTER_ABI);
 const MULTICALL_INTERFACE = new ethers.Interface(MULTICALL3_ABI);
 
 const contractCaches = new WeakMap();
+
+function withTimeout(promise, timeoutMs, label) {
+  let timer;
+
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  return Promise.race([promise, timeout]).finally(() => {
+    clearTimeout(timer);
+  });
+}
 
 function cachedContract(provider, address, abi, type) {
   let cache = contractCaches.get(provider);
@@ -117,9 +134,11 @@ async function quoteOne(provider, request, blockTag) {
           "algebra"
         );
 
+    let quotePromise;
+
     if (request.kind === "V3") {
-      const result =
-        await contract.quoteExactInputSingle.staticCall(
+      quotePromise =
+        contract.quoteExactInputSingle.staticCall(
           {
             tokenIn: request.tokenIn,
             tokenOut: request.tokenOut,
@@ -129,21 +148,32 @@ async function quoteOne(provider, request, blockTag) {
           },
           { blockTag }
         );
-
-      return result.amountOut;
+    } else if (request.kind === "ALGEBRA") {
+      quotePromise =
+        contract.quoteExactInputSingle.staticCall(
+          request.tokenIn,
+          request.tokenOut,
+          request.amountIn,
+          0n,
+          { blockTag }
+        );
+    } else {
+      return null;
     }
 
-    const result =
-      await contract.quoteExactInputSingle.staticCall(
-        request.tokenIn,
-        request.tokenOut,
-        request.amountIn,
-        0n,
-        { blockTag }
-      );
+    const result = await withTimeout(
+      quotePromise,
+      INDIVIDUAL_TIMEOUT_MS,
+      "Individual quote"
+    );
 
     return result.amountOut;
-  } catch {
+  } catch (error) {
+    console.warn(
+      "Individual quote failed:",
+      error.shortMessage || error.message
+    );
+
     return null;
   }
 }
@@ -178,7 +208,7 @@ async function quoteMany(
   provider,
   requests,
   blockTag,
-  batchSize = 80
+  batchSize = 4
 ) {
   if (!Array.isArray(requests)) {
     throw new Error("quoteMany expects an array of requests.");
@@ -210,12 +240,16 @@ async function quoteMany(
         [calls]
       );
 
-      const rawResult = await provider.call(
-        {
-          to: MULTICALL3_ADDRESS,
-          data: callData,
-        },
-        blockTag
+      const rawResult = await withTimeout(
+        provider.call(
+          {
+            to: MULTICALL3_ADDRESS,
+            data: callData,
+          },
+          blockTag
+        ),
+        MULTICALL_TIMEOUT_MS,
+        "Multicall"
       );
 
       const decoded = MULTICALL_INTERFACE.decodeFunctionResult(
@@ -242,13 +276,13 @@ async function quoteMany(
       }
     } catch (batchError) {
       console.warn(
-        "Multicall failed; using bounded individual quote fallback:",
+        "Multicall failed or timed out; starting individual quote fallback:",
         batchError.shortMessage || batchError.message
       );
 
       const fallbackResults = await mapWithLimit(
         batch,
-        6,
+        FALLBACK_CONCURRENCY,
         (request) => quoteOne(provider, request, blockTag)
       );
 
