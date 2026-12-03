@@ -1,11 +1,11 @@
-
 const { ethers } = require("hardhat");
 const { quoteMany } = require("../bot/prices");
 
 const RPC = process.env.ARBITRUM_RPC_URL;
 const RUN_MS = 6 * 60 * 1000;
 const PAUSE_MS = 5_000;
-const RPC_TIMEOUT_MS = 20_000;
+const RPC_TIMEOUT_MS = 25_000;
+const QUOTE_BATCH_SIZE = 4;
 
 const BPS = 10_000n;
 const SLIPPAGE_BPS = 50n;
@@ -69,10 +69,7 @@ async function withinDeadline(promise, deadline, label) {
   checkTime(deadline);
 
   const remaining = deadline - Date.now();
-  const timeout = Math.max(
-    1,
-    Math.min(RPC_TIMEOUT_MS, remaining)
-  );
+  const timeout = Math.max(1, Math.min(RPC_TIMEOUT_MS, remaining));
 
   let timer;
 
@@ -124,8 +121,7 @@ function makeContractLeg(venue, tokenOut, fee, quotedOut) {
     router: venue.router,
     tokenOut: tokenOut.address,
     v3Fee: fee === null ? 0 : fee,
-    minAmountOut:
-      quotedOut * (BPS - SLIPPAGE_BPS) / BPS,
+    minAmountOut: quotedOut * (BPS - SLIPPAGE_BPS) / BPS,
   };
 }
 
@@ -149,7 +145,7 @@ async function findBestRoute(
         quoteRequest(leg, borrow, intermediate, amount)
       ),
       block,
-      80
+      QUOTE_BATCH_SIZE
     ),
     deadline,
     "First-leg quotes"
@@ -169,10 +165,7 @@ async function findBestRoute(
     const previous = bestFirstByVenue.get(leg.venue.name);
 
     if (!previous || output > previous.output) {
-      bestFirstByVenue.set(
-        leg.venue.name,
-        { ...leg, output }
-      );
+      bestFirstByVenue.set(leg.venue.name, { ...leg, output });
     }
   }
 
@@ -205,7 +198,7 @@ async function findBestRoute(
         )
       ),
       block,
-      80
+      QUOTE_BATCH_SIZE
     ),
     deadline,
     "Second-leg quotes"
@@ -221,9 +214,7 @@ async function findBestRoute(
     const finalOutput = secondQuotes[i];
     if (!finalOutput || finalOutput <= 0n) continue;
 
-    const premium =
-      (amount * premiumBps + BPS / 2n) / BPS;
-
+    const premium = (amount * premiumBps + BPS / 2n) / BPS;
     const surplus = finalOutput - amount - premium;
 
     if (!best || surplus > best.surplus) {
@@ -356,7 +347,6 @@ async function estimateFullTransaction(
   }
 
   const totalGasUnits = executionGas + l1GasUnits;
-
   const rawL2CostWei = executionGas * gasPrice;
   const rawL1CostWei = l1GasUnits * gasPrice;
   const rawTotalCostWei = rawL2CostWei + rawL1CostWei;
@@ -399,7 +389,7 @@ async function convertGasToBorrowToken(
         quoteRequest(leg, TOKENS[0], borrow, gasWei)
       ),
       block,
-      80
+      QUOTE_BATCH_SIZE
     ),
     deadline,
     "Gas conversion quotes"
@@ -436,6 +426,8 @@ async function main() {
   console.log("Uniswap fee tiers: 500 and 3000.");
   console.log("Gas includes L2 execution and estimated L1 data cost.");
   console.log("A 20% gas-cost safety buffer is applied.");
+  console.log("Quote batch size:", QUOTE_BATCH_SIZE);
+  console.log("Quote fallback is bounded by individual request timeouts.");
   console.log("Started:", new Date(started).toISOString());
 
   try {
@@ -542,10 +534,7 @@ async function main() {
               checkTime(deadline);
 
               const size = borrow.size;
-              const amount = ethers.parseUnits(
-                size,
-                borrow.decimals
-              );
+              const amount = ethers.parseUnits(size, borrow.decimals);
 
               const route = await findBestRoute(
                 forkProvider,
@@ -575,14 +564,13 @@ async function main() {
 
                 checkTime(deadline);
 
-                const gasInBorrowToken =
-                  await convertGasToBorrowToken(
-                    forkProvider,
-                    costs.bufferedTotalCostWei,
-                    borrow,
-                    block,
-                    deadline
-                  );
+                const gasInBorrowToken = await convertGasToBorrowToken(
+                  forkProvider,
+                  costs.bufferedTotalCostWei,
+                  borrow,
+                  block,
+                  deadline
+                );
 
                 checkTime(deadline);
 
@@ -625,14 +613,9 @@ async function main() {
                     borrow.decimals
                   ),
 
-                  executionGasUnits:
-                    costs.executionGas.toString(),
-
-                  l1DataGasUnits:
-                    costs.l1GasUnits.toString(),
-
-                  totalGasUnits:
-                    costs.totalGasUnits.toString(),
+                  executionGasUnits: costs.executionGas.toString(),
+                  l1DataGasUnits: costs.l1GasUnits.toString(),
+                  totalGasUnits: costs.totalGasUnits.toString(),
 
                   gasPriceGwei: ethers.formatUnits(
                     costs.gasPrice,
@@ -647,11 +630,13 @@ async function main() {
                     costs.rawL1CostWei
                   ),
 
-                  totalGasCostETHBeforeBuffer:
-                    ethers.formatEther(costs.rawTotalCostWei),
+                  totalGasCostETHBeforeBuffer: ethers.formatEther(
+                    costs.rawTotalCostWei
+                  ),
 
-                  totalGasCostETHWith20PercentBuffer:
-                    ethers.formatEther(costs.bufferedTotalCostWei),
+                  totalGasCostETHWith20PercentBuffer: ethers.formatEther(
+                    costs.bufferedTotalCostWei
+                  ),
 
                   gasCostInBorrowToken: ethers.formatUnits(
                     gasInBorrowToken,
@@ -711,7 +696,6 @@ async function main() {
 
         stopReason = "ROUND_ERROR";
 
-        // Avoid repeatedly restarting a failing fork too quickly.
         const remaining = deadline - Date.now();
 
         if (remaining > 0) {
@@ -735,10 +719,12 @@ async function main() {
       stopReason = "TIME_LIMIT";
     } else {
       stopReason = "FATAL_ERROR";
+
       console.error(
         "FORK_SIMULATION_FAILED:",
         error.shortMessage || error.message
       );
+
       process.exitCode = 1;
     }
 
@@ -750,10 +736,8 @@ async function main() {
       fullSimulations: simulations,
       positiveAfterBufferedGas: positiveAfterGas,
       rejectedOrUnprofitable,
-      durationMinutes:
-        ((Date.now() - started) / 60000).toFixed(2),
-      durationSeconds:
-        ((Date.now() - started) / 1000).toFixed(1),
+      durationMinutes: ((Date.now() - started) / 60000).toFixed(2),
+      durationSeconds: ((Date.now() - started) / 1000).toFixed(1),
     }));
 
     if (liveProvider && typeof liveProvider.destroy === "function") {
