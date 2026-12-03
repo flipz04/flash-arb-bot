@@ -1,4 +1,3 @@
-
 const { ethers } = require("ethers");
 const { quoteLeg } = require("./prices");
 const { FLASH_ARB_EXECUTOR_ABI } = require("./abis");
@@ -217,7 +216,9 @@ async function estimateGasCostUsd({
     );
 
   const totalGasEstimate = components.gasEstimate;
+  const l1GasEstimate = components.gasEstimateForL1;
   const baseFee = components.baseFee;
+  const l1BaseFeeEstimate = components.l1BaseFeeEstimate;
 
   if (totalGasEstimate <= 0n) {
     throw new Error("Arbitrum returned an invalid gas estimate.");
@@ -227,15 +228,56 @@ async function estimateGasCostUsd({
     throw new Error("Arbitrum returned an invalid base fee.");
   }
 
+  if (l1GasEstimate > totalGasEstimate) {
+    throw new Error(
+      `Arbitrum returned inconsistent gas estimates: L1=${l1GasEstimate}, total=${totalGasEstimate}.`
+    );
+  }
+
+  const executionGasEstimate = totalGasEstimate - l1GasEstimate;
+
   const bufferedBaseFee =
     (baseFee * BigInt(100 + config.gasPriceBufferPct)) / 100n;
 
-  const totalCostWei = totalGasEstimate * bufferedBaseFee;
+  // gasEstimate is the total gas-equivalent estimate.
+  // gasEstimateForL1 is the L1 data-fee portion within that total.
+  // Do not add gasEstimateForL1 to gasEstimate again.
+  const executionCostWei =
+    executionGasEstimate * bufferedBaseFee;
 
-  return (
-    Number(ethers.formatUnits(totalCostWei, 18)) *
-    ethUsdPrice
+  const l1CostWei =
+    l1GasEstimate * bufferedBaseFee;
+
+  const totalCostWei =
+    totalGasEstimate * bufferedBaseFee;
+
+  const executionCostEth = ethers.formatEther(executionCostWei);
+  const l1CostEth = ethers.formatEther(l1CostWei);
+  const totalCostEth = ethers.formatEther(totalCostWei);
+
+  console.log("\n========== ARBITRUM GAS FEE BREAKDOWN ==========");
+  console.log(`Route: ${pair.label}`);
+  console.log(
+    `Trade size: ${ethers.formatUnits(amountIn, pair.borrowedToken.decimals)} ${pair.borrowedToken.symbol}`
   );
+  console.log(`Quote block: ${blockTag}`);
+  console.log(`Total gas estimate: ${totalGasEstimate}`);
+  console.log(`L1 gas component: ${l1GasEstimate}`);
+  console.log(`Derived execution gas: ${executionGasEstimate}`);
+  console.log(`Base fee: ${ethers.formatUnits(baseFee, "gwei")} gwei`);
+  console.log(`L1 base fee estimate: ${l1BaseFeeEstimate}`);
+  console.log(`Gas price buffer: ${config.gasPriceBufferPct}%`);
+  console.log(`Execution cost: ${executionCostEth} ETH`);
+  console.log(`L1 data cost: ${l1CostEth} ETH`);
+  console.log(`Total gas cost: ${totalCostEth} ETH`);
+  console.log(
+    `Total gas cost: $${(
+      Number(totalCostEth) * ethUsdPrice
+    ).toFixed(6)}`
+  );
+  console.log("================================================\n");
+
+  return Number(totalCostEth) * ethUsdPrice;
 }
 
 function profitInUsd(profitTokenUnits, borrowedToken, ethUsdPrice) {
