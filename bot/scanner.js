@@ -1,3 +1,4 @@
+
 const { ethers } = require("ethers");
 const { quoteLeg } = require("./prices");
 const { FLASH_ARB_EXECUTOR_ABI } = require("./abis");
@@ -21,7 +22,16 @@ const NODE_INTERFACE_ADDRESS =
   "0x00000000000000000000000000000000000000C8";
 
 const NODE_INTERFACE_ABI = [
-  "function gasEstimateComponents(address to, bool contractCreation, bytes data) payable returns (uint64 gasEstimate, uint64 gasEstimateForL1, uint256 baseFee, uint256 l1BaseFeeEstimate)"
+  "function gasEstimateComponents(address to, bool contractCreation, bytes data) payable returns (uint64 gasEstimate, uint64 gasEstimateForL1, uint256 baseFee, uint256 l1BaseFeeEstimate)",
+  "function gasEstimateL1Component(address to, bool contractCreation, bytes data) payable returns (uint64 gasEstimateForL1, uint256 baseFee, uint256 l1BaseFeeEstimate)",
+];
+
+// Arbitrum ArbGasInfo precompile.
+const ARB_GAS_INFO_ADDRESS =
+  "0x000000000000000000000000000000000000006C";
+
+const ARB_GAS_INFO_ABI = [
+  "function getL1BaseFeeEstimate() view returns (uint256)",
 ];
 
 const CHAINLINK_ABI = [
@@ -156,6 +166,72 @@ function buildTransactionData({
   );
 }
 
+// Independent diagnostic reads. These do not alter the gas-cost
+// calculation used by the scanner.
+async function readL1FeeDiagnostics({
+  provider,
+  nodeInterface,
+  to,
+  transactionData,
+  owner,
+  blockTag,
+}) {
+  const overrides = {
+    blockTag,
+    from: owner,
+  };
+
+  console.log("\n========== INDEPENDENT L1 FEE DIAGNOSTICS ==========");
+
+  try {
+    const standalone =
+      await nodeInterface.gasEstimateL1Component.staticCall(
+        to,
+        false,
+        transactionData,
+        overrides
+      );
+
+    console.log("Standalone L1 component:");
+    console.log(`  L1 gas estimate: ${standalone.gasEstimateForL1}`);
+    console.log(
+      `  Base fee: ${ethers.formatUnits(standalone.baseFee, "gwei")} gwei`
+    );
+    console.log(
+      `  L1 base fee estimate: ${standalone.l1BaseFeeEstimate}`
+    );
+  } catch (err) {
+    console.log(
+      "Standalone L1 component read FAILED:",
+      err.shortMessage || err.message
+    );
+  }
+
+  try {
+    const arbGasInfo = new ethers.Contract(
+      ARB_GAS_INFO_ADDRESS,
+      ARB_GAS_INFO_ABI,
+      provider
+    );
+
+    const l1BaseFee =
+      await arbGasInfo.getL1BaseFeeEstimate({
+        blockTag,
+      });
+
+    console.log(
+      `ArbGasInfo L1 base fee estimate: ${l1BaseFee}`
+    );
+  } catch (err) {
+    console.log(
+      "ArbGasInfo read FAILED:",
+      err.shortMessage || err.message
+    );
+  }
+
+  console.log("====================================================\n");
+}
+
 async function estimateGasCostUsd({
   provider,
   pair,
@@ -233,6 +309,17 @@ async function estimateGasCostUsd({
       `Arbitrum returned inconsistent gas estimates: L1=${l1GasEstimate}, total=${totalGasEstimate}.`
     );
   }
+
+  // Read independent L1 fee data at the same block.
+  // Diagnostic failures do not silently become zero or change the estimate.
+  await readL1FeeDiagnostics({
+    provider,
+    nodeInterface,
+    to: config.contractAddress,
+    transactionData,
+    owner,
+    blockTag,
+  });
 
   const executionGasEstimate = totalGasEstimate - l1GasEstimate;
 
