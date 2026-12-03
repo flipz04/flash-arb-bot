@@ -5,8 +5,10 @@ const { quoteMany } = require("../bot/prices");
 const RPC = process.env.ARBITRUM_RPC_URL;
 const RUN_MS = 20 * 60 * 1000;
 const PAUSE_MS = 30_000;
+
 const BPS = 10_000n;
 const SLIPPAGE_BPS = 50n;
+const GAS_SAFETY_BPS = 12_000n;
 
 const AAVE_PROVIDER = "0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb";
 const AAVE_POOL = "0x794a61358d6845594f94dc1db02a252b5b4814ad";
@@ -22,7 +24,7 @@ const TOKENS = [
   { symbol: "wstETH", address: "0x5979D7b546E38E414F7E9822514be443A4800529", decimals: 18, sizes: ["0.01", "0.05"] },
   { symbol: "GMX", address: "0xfc5a1a6eb0762c7ad06ed22c90d7e710e35ad0a", decimals: 18, sizes: ["1", "5"] },
   { symbol: "LINK", address: "0xf97f4df75117a78c1a5a0dbb814af92458539fb4", decimals: 18, sizes: ["1", "5"] },
-  { symbol: "DAI", address: "0xda10009cbd5d07dd0cecc66161fc93d7c9000da1", decimals: 18, sizes: ["100", "500"] },
+  { symbol: "DAI", address: "0xda10009dcd5d07dd0cecc66161fc93d7c9000da1", decimals: 18, sizes: ["100", "500"] },
   { symbol: "USDC.e", address: "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8", decimals: 6, sizes: ["100", "500"] },
 ];
 
@@ -85,12 +87,21 @@ function makeContractLeg(venue, tokenOut, fee, quotedOut) {
   };
 }
 
-async function findBestRoute(provider, borrow, intermediate, amount, block, premiumBps) {
+async function findBestRoute(
+  provider,
+  borrow,
+  intermediate,
+  amount,
+  block,
+  premiumBps
+) {
   const legs = allLegs();
 
   const firstQuotes = await quoteMany(
     provider,
-    legs.map(leg => quoteRequest(leg, borrow, intermediate, amount)),
+    legs.map(leg =>
+      quoteRequest(leg, borrow, intermediate, amount)
+    ),
     block,
     80
   );
@@ -105,7 +116,10 @@ async function findBestRoute(provider, borrow, intermediate, amount, block, prem
     const previous = bestFirstByVenue.get(leg.venue.name);
 
     if (!previous || output > previous.output) {
-      bestFirstByVenue.set(leg.venue.name, { ...leg, output });
+      bestFirstByVenue.set(
+        leg.venue.name,
+        { ...leg, output }
+      );
     }
   }
 
@@ -125,7 +139,12 @@ async function findBestRoute(provider, borrow, intermediate, amount, block, prem
   const secondQuotes = await quoteMany(
     provider,
     jobs.map(job =>
-      quoteRequest(job.second, intermediate, borrow, job.first.output)
+      quoteRequest(
+        job.second,
+        intermediate,
+        borrow,
+        job.first.output
+      )
     ),
     block,
     80
@@ -137,7 +156,9 @@ async function findBestRoute(provider, borrow, intermediate, amount, block, prem
     const finalOutput = secondQuotes[i];
     if (!finalOutput || finalOutput <= 0n) continue;
 
-    const premium = (amount * premiumBps + BPS / 2n) / BPS;
+    const premium =
+      (amount * premiumBps + BPS / 2n) / BPS;
+
     const surplus = finalOutput - amount - premium;
 
     if (!best || surplus > best.surplus) {
@@ -188,7 +209,6 @@ async function deployExecutor(signer) {
 async function estimateFullTransaction(
   forkProvider,
   liveProvider,
-  signer,
   executor,
   route
 ) {
@@ -201,20 +221,23 @@ async function estimateFullTransaction(
     deadline: BigInt(block.timestamp + 90),
   };
 
-  const transaction = await executor.startArbitrage.populateTransaction(
-    route.borrow.address,
-    route.amount,
-    params
-  );
+  const transaction =
+    await executor.startArbitrage.populateTransaction(
+      route.borrow.address,
+      route.amount,
+      params
+    );
 
-  // Simulates the actual Aave flash loan and both swaps on the local fork.
-  const executionGas = await executor.startArbitrage.estimateGas(
-    route.borrow.address,
-    route.amount,
-    params
-  );
+  // Estimate the actual flash-loan callback and both swaps
+  // against the local Arbitrum fork. No live transaction is sent.
+  const executionGas =
+    await executor.startArbitrage.estimateGas(
+      route.borrow.address,
+      route.amount,
+      params
+    );
 
-  // NodeInterface is queried on the real Arbitrum RPC for the L1 data fee.
+  // Estimate the L1 data component using Arbitrum's NodeInterface.
   const node = new ethers.Contract(
     NODE_INTERFACE,
     NODE_ABI,
@@ -228,22 +251,46 @@ async function estimateFullTransaction(
   );
 
   const l1GasUnits = l1.gasEstimateForL1;
-  const liveBaseFee = l1.baseFee;
+  const baseFee = l1.baseFee;
 
-  const l2CostWei = executionGas * liveBaseFee;
-  const l1CostWei = l1GasUnits * liveBaseFee;
+  // Use the current network gas price, which can include a priority fee.
+  const feeData = await liveProvider.getFeeData();
+  const gasPrice = feeData.gasPrice ?? baseFee;
+
+  if (gasPrice <= 0n) {
+    throw new Error("Could not obtain a valid Arbitrum gas price.");
+  }
+
+  // Arbitrum total gas units = L2 execution + L1 data component.
+  const totalGasUnits = executionGas + l1GasUnits;
+
+  const rawL2CostWei = executionGas * gasPrice;
+  const rawL1CostWei = l1GasUnits * gasPrice;
+  const rawTotalCostWei = rawL2CostWei + rawL1CostWei;
+
+  // Add a 20% estimation cushion to avoid overstating net profit.
+  const bufferedTotalCostWei =
+    (rawTotalCostWei * GAS_SAFETY_BPS + BPS - 1n) / BPS;
 
   return {
     executionGas,
     l1GasUnits,
-    liveBaseFee,
-    l2CostWei,
-    l1CostWei,
-    totalCostWei: l2CostWei + l1CostWei,
+    totalGasUnits,
+    baseFee,
+    gasPrice,
+    rawL2CostWei,
+    rawL1CostWei,
+    rawTotalCostWei,
+    bufferedTotalCostWei,
   };
 }
 
-async function convertGasToBorrowToken(provider, gasWei, borrow, block) {
+async function convertGasToBorrowToken(
+  provider,
+  gasWei,
+  borrow,
+  block
+) {
   if (borrow.address.toLowerCase() === WETH.toLowerCase()) {
     return gasWei;
   }
@@ -260,7 +307,8 @@ async function convertGasToBorrowToken(provider, gasWei, borrow, block) {
   );
 
   return outputs.reduce(
-    (best, value) => value && value > best ? value : best,
+    (best, value) =>
+      value && value > best ? value : best,
     0n
   );
 }
@@ -276,15 +324,20 @@ async function main() {
   const network = await forkProvider.getNetwork();
 
   if (network.chainId !== 42161n) {
-    throw new Error("Safety stop: expected Arbitrum mainnet fork (chain ID 42161).");
+    throw new Error(
+      "Safety stop: expected Arbitrum mainnet fork (chain ID 42161)."
+    );
   }
 
   const [signer] = await ethers.getSigners();
 
   console.log("ARBITRUM FORK PAPER SIMULATION");
   console.log("20 minutes; refresh every 30 seconds.");
-  console.log("No live-chain transactions. No private key required.");
+  console.log("No live-chain transactions.");
+  console.log("No private key required.");
   console.log("Only Uniswap V3 and Camelot V3 routes are tested.");
+  console.log("Gas includes L2 execution and estimated L1 data cost.");
+  console.log("A 20% gas-cost safety buffer is applied.");
   console.log("Started:", new Date().toISOString());
 
   const started = Date.now();
@@ -299,7 +352,7 @@ async function main() {
     round++;
 
     try {
-      // Refresh local fork to the latest Arbitrum state.
+      // Refresh the local fork to the latest Arbitrum state.
       await forkProvider.send("hardhat_reset", [
         { forking: { jsonRpcUrl: RPC } },
       ]);
@@ -313,18 +366,24 @@ async function main() {
         forkProvider
       );
 
-      const premiumBps = await aave.FLASHLOAN_PREMIUM_TOTAL();
+      const premiumBps =
+        await aave.FLASHLOAN_PREMIUM_TOTAL();
 
       const requiredContracts = [
         AAVE_POOL,
-        ...VENUES.flatMap(venue => [venue.quoter, venue.router]),
+        ...VENUES.flatMap(venue => [
+          venue.quoter,
+          venue.router,
+        ]),
       ];
 
       for (const address of requiredContracts) {
         const code = await forkProvider.getCode(address);
 
         if (!code || code === "0x") {
-          throw new Error(`Missing contract code on fork: ${address}`);
+          throw new Error(
+            `Missing contract code on fork: ${address}`
+          );
         }
       }
 
@@ -339,7 +398,10 @@ async function main() {
 
           for (const [borrow, intermediate] of directions) {
             for (const size of borrow.sizes) {
-              const amount = ethers.parseUnits(size, borrow.decimals);
+              const amount = ethers.parseUnits(
+                size,
+                borrow.decimals
+              );
 
               const route = await findBestRoute(
                 forkProvider,
@@ -350,6 +412,8 @@ async function main() {
                 premiumBps
               );
 
+              // This is only a pre-gas candidate.
+              // It is never counted as net profit.
               if (!route || route.surplus <= 0n) continue;
 
               candidates++;
@@ -359,21 +423,27 @@ async function main() {
                 const costs = await estimateFullTransaction(
                   forkProvider,
                   liveProvider,
-                  signer,
                   executor,
                   route
                 );
 
-                const gasInBorrowToken = await convertGasToBorrowToken(
-                  forkProvider,
-                  costs.totalCostWei,
-                  borrow,
-                  block
-                );
+                const gasInBorrowToken =
+                  await convertGasToBorrowToken(
+                    forkProvider,
+                    costs.bufferedTotalCostWei,
+                    borrow,
+                    block
+                  );
 
                 if (gasInBorrowToken === 0n) {
                   rejectedOrUnprofitable++;
-                  console.log("GAS_CONVERSION_UNKNOWN", borrow.symbol, route.route);
+
+                  console.log(
+                    "GAS_CONVERSION_UNKNOWN",
+                    borrow.symbol,
+                    route.route
+                  );
+
                   continue;
                 }
 
@@ -393,23 +463,62 @@ async function main() {
                   pair: `${borrow.symbol}/${intermediate.symbol}`,
                   size: `${size} ${borrow.symbol}`,
                   route: route.route,
+
                   surplusBeforeGas: ethers.formatUnits(
                     route.surplus,
                     borrow.decimals
                   ),
-                  executionGasUnits: costs.executionGas.toString(),
-                  l1DataGasUnits: costs.l1GasUnits.toString(),
-                  l2ExecutionCostETH: ethers.formatEther(costs.l2CostWei),
-                  l1DataCostETH: ethers.formatEther(costs.l1CostWei),
-                  totalGasCostETH: ethers.formatEther(costs.totalCostWei),
+
+                  aavePremium: ethers.formatUnits(
+                    route.premium,
+                    borrow.decimals
+                  ),
+
+                  executionGasUnits:
+                    costs.executionGas.toString(),
+
+                  l1DataGasUnits:
+                    costs.l1GasUnits.toString(),
+
+                  totalGasUnits:
+                    costs.totalGasUnits.toString(),
+
+                  gasPriceGwei: ethers.formatUnits(
+                    costs.gasPrice,
+                    9
+                  ),
+
+                  l2ExecutionCostETH: ethers.formatEther(
+                    costs.rawL2CostWei
+                  ),
+
+                  l1DataCostETH: ethers.formatEther(
+                    costs.rawL1CostWei
+                  ),
+
+                  totalGasCostETHBeforeBuffer:
+                    ethers.formatEther(
+                      costs.rawTotalCostWei
+                    ),
+
+                  totalGasCostETHWith20PercentBuffer:
+                    ethers.formatEther(
+                      costs.bufferedTotalCostWei
+                    ),
+
                   gasCostInBorrowToken: ethers.formatUnits(
                     gasInBorrowToken,
                     borrow.decimals
                   ),
-                  estimatedNet: ethers.formatUnits(net, borrow.decimals),
+
+                  estimatedNetAfterGas: ethers.formatUnits(
+                    net,
+                    borrow.decimals
+                  ),
+
                   status: net > 0n
-                    ? "POSITIVE_AFTER_ESTIMATED_GAS"
-                    : "NOT_PROFITABLE_AFTER_GAS",
+                    ? "POSITIVE_AFTER_BUFFERED_GAS"
+                    : "NOT_PROFITABLE_AFTER_BUFFERED_GAS",
                 }));
               } catch (error) {
                 rejectedOrUnprofitable++;
@@ -418,7 +527,9 @@ async function main() {
                   "FORK_EXECUTION_REJECTED",
                   borrow.symbol,
                   route.route,
-                  error.shortMessage || error.reason || error.message
+                  error.shortMessage ||
+                    error.reason ||
+                    error.message
                 );
               }
             }
@@ -432,7 +543,7 @@ async function main() {
         positiveBeforeGas: roundCandidates,
         totalCandidates: candidates,
         fullSimulations: simulations,
-        positiveAfterGas,
+        positiveAfterBufferedGas: positiveAfterGas,
         rejectedOrUnprofitable,
       }));
     } catch (error) {
@@ -447,7 +558,10 @@ async function main() {
 
     if (remaining > 0) {
       await new Promise(resolve =>
-        setTimeout(resolve, Math.min(PAUSE_MS, remaining))
+        setTimeout(
+          resolve,
+          Math.min(PAUSE_MS, remaining)
+        )
       );
     }
   }
@@ -456,9 +570,10 @@ async function main() {
     rounds: round,
     positiveBeforeGas: candidates,
     fullSimulations: simulations,
-    positiveAfterGas,
+    positiveAfterBufferedGas: positiveAfterGas,
     rejectedOrUnprofitable,
-    durationMinutes: ((Date.now() - started) / 60000).toFixed(2),
+    durationMinutes:
+      ((Date.now() - started) / 60000).toFixed(2),
   }));
 }
 
