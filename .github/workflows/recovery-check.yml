@@ -1,4 +1,4 @@
-name: Recovery Write Check
+name: Recover Patchy Code
 
 on:
   workflow_dispatch:
@@ -7,10 +7,51 @@ permissions:
   contents: write
 
 jobs:
-  check:
+  recover:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
     steps:
       - uses: actions/checkout@v4
-      - name: Verify branch creation
+        with:
+          fetch-depth: 0
+
+      - name: Recover and verify code
+        shell: bash
         run: |
-          git push origin HEAD:refs/heads/recovery-write-check
+          set -euo pipefail
+
+          git fetch origin recovery-write-check
+          git show FETCH_HEAD:recovery-payload.b64 \
+            | base64 --decode > /tmp/recovery.patch.gz
+
+          echo "4d5289a8835ff007de72efd275113b4d0e6f9922a34c187f2615fdd8ab91c7ad  /tmp/recovery.patch.gz" \
+            | sha256sum -c -
+
+          gzip -dc /tmp/recovery.patch.gz > /tmp/recovery.patch
+
+          echo "0e215e73dae8129a1945f629c0744c3ea753c91e17d0c924ba753d335d78385e  /tmp/recovery.patch" \
+            | sha256sum -c -
+
+          git checkout --detach 09d3f176ba6d5a7ffa73119750697048ea85c766
+
+          git apply --check /tmp/recovery.patch
+          git apply --index /tmp/recovery.patch
+
+          git write-tree > /tmp/restored-tree
+
+          GIT_INDEX_FILE=/tmp/verify-index git read-tree "$(cat /tmp/restored-tree)"
+
+          GIT_INDEX_FILE=/tmp/verify-index git rm -r --cached --ignore-unmatch .github/workflows/
+
+          TREE=$(GIT_INDEX_FILE=/tmp/verify-index git write-tree)
+
+          test "$TREE" = "f8de8304ef9f5b68a8cc20b50376a8c75e75cda8"
+
+          git config user.name "Recovery Bot"
+          git config user.email "recovery@users.noreply.github.com"
+
+          git commit -m "Recover verified Patchy code"
+          git push origin HEAD:refs/heads/recovered-patchy
+
+          echo "Recovery verified and pushed successfully."
