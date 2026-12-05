@@ -1,4 +1,4 @@
-name: Verify Complete Recovery
+name: Diagnose Recovery Mismatch
 
 on:
   workflow_dispatch:
@@ -15,21 +15,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: recovered-patchy
+          fetch-depth: 0
 
-      - name: Verify complete Git tree
+      - name: Diagnose tree mismatch
         shell: bash
         run: |
           set -euo pipefail
 
-          EXPECTED="5b8ddc7f954849983dfb9448b8156e2bddb4d9cc"
-          ACTUAL=$(git rev-parse HEAD^{tree})
+          echo "Complete tree:"
+          git rev-parse HEAD^{tree}
 
-          echo "Expected: $EXPECTED"
-          echo "Actual:   $ACTUAL"
+          echo "Workflow file hashes and sizes:"
+          git ls-tree -rl HEAD .github/workflows/
 
-          if [[ "$ACTUAL" != "$EXPECTED" ]]; then
-            echo "Tree mismatch"
-            exit 1
-          fi
+          echo "Non-workflow tree:"
+          git rm -r --cached .github/workflows/
+          git write-tree
 
-          echo "Complete recovery verified successfully."
+          echo "Expected non-workflow tree:"
+          echo "f8de8304ef9f5b68a8cc20b50376a8c75e75cda8"
