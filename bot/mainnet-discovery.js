@@ -1,6 +1,7 @@
 
 const { ethers } = require("ethers");
-const { quoteMany } = require("./prices");
+const { quoteMany, mapWithLimit } = require("./prices");
+const { UNISWAP_V3, CAMELOT, V2_VENUES, WEETH } = require("./mainnet-routes");
 
 const CHAIN_ID = 42161n;
 const BPS = 10000n;
@@ -25,33 +26,42 @@ const TOKEN_CANDIDATES = [
   { symbol: "LINK", address: "0xf97f4df75117a78c1a5a0dbb814af92458539fb4", decimals: 18, sizes: ["1", "5"] },
   { symbol: "DAI", address: "0xda10009cbd5d07dd0cecc66161fc93d7c9000da1", decimals: 18, sizes: ["100", "500"] },
   { symbol: "USDC.e", address: "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8", decimals: 6, sizes: ["100", "500"] },
+  WEETH,
 ];
+
+// Preserve the original ten-asset grid and add targeted markets for the new assets.
+const ADDED_MARKETS = [["WETH", "weETH"], ["USDC", "weETH"]];
+function buildDiscoveryPairs(tokens) {
+  return tokens.flatMap((token, index) =>
+    tokens.slice(index + 1).filter((other) =>
+      other.symbol !== WEETH.symbol ||
+      ADDED_MARKETS.some(([left, right]) => token.symbol === left && other.symbol === right)
+    ).map((other) => [token, other])
+  );
+}
 
 const VENUES = [
   {
-    name: "Uniswap V3",
-    type: "V3",
-    quoter: "0x61ffe014ba17989e743c5f6cb21bf9697530b21e",
+    ...UNISWAP_V3,
     fees: [100, 500, 3000, 10000],
   },
   {
     name: "PancakeSwap V3",
-    type: "V3",
+    kind: "V3",
     quoter: "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
-    fees: [100, 500, 3000, 10000],
+    fees: [100, 500, 2500, 10000],
   },
   {
     name: "SushiSwap V3",
-    type: "V3",
+    kind: "V3",
     quoter: "0x0524E833cCD057e4d7A296e3aaAb9f7675964Ce1",
     fees: [100, 500, 3000, 10000],
   },
   {
-    name: "Camelot Algebra",
-    type: "ALGEBRA",
-    quoter: "0x0fc73040b26e9bc8514fa028d998e73a254fa76e",
+    ...CAMELOT,
     fees: [null],
   },
+  ...V2_VENUES.map((venue) => ({ ...venue, fees: [null] })),
 ];
 
 const ERC20_ABI = [
@@ -63,39 +73,17 @@ const AAVE_ABI = [
   "function FLASHLOAN_PREMIUM_TOTAL() view returns (uint128)",
 ];
 
-function mapWithLimit(items, limit, mapper) {
-  const results = new Array(items.length);
-  let nextIndex = 0;
-
-  async function worker() {
-    while (true) {
-      const index = nextIndex++;
-
-      if (index >= items.length) return;
-
-      results[index] = await mapper(items[index], index);
-    }
-  }
-
-  return Promise.all(
-    Array.from(
-      { length: Math.min(limit, items.length) },
-      () => worker()
-    )
-  ).then(() => results);
-}
-
-async function hasCode(provider, address, label) {
-  const code = await provider.getCode(address);
+async function hasCode(provider, address, label, blockTag) {
+  const code = await provider.getCode(address, blockTag);
 
   if (!code || code === "0x") {
     throw new Error(label + " has no contract code");
   }
 }
 
-async function verifyToken(provider, candidate) {
+async function verifyToken(provider, candidate, blockTag) {
   try {
-    await hasCode(provider, candidate.address, candidate.symbol);
+    await hasCode(provider, candidate.address, candidate.symbol, blockTag);
 
     const token = new ethers.Contract(
       candidate.address,
@@ -104,8 +92,8 @@ async function verifyToken(provider, candidate) {
     );
 
     const [symbol, decimals] = await Promise.all([
-      token.symbol(),
-      token.decimals(),
+      token.symbol({ blockTag }),
+      token.decimals({ blockTag }),
     ]);
 
     if (symbol !== candidate.symbol) {
@@ -152,14 +140,15 @@ function buildLegs() {
 
 function buildQuoteRequest(leg, tokenIn, tokenOut, amountIn) {
   const request = {
-    kind: leg.venue.type,
+    kind: leg.venue.kind,
+    router: leg.venue.router,
     quoter: leg.venue.quoter,
     tokenIn: tokenIn.address,
     tokenOut: tokenOut.address,
     amountIn,
   };
 
-  if (leg.venue.type === "V3") {
+  if (leg.venue.kind === "V3") {
     request.fee = leg.fee;
   }
 
@@ -174,7 +163,7 @@ function recordQuoteFailure(leg, tokenIn, tokenOut, stats) {
       "Quote unavailable: " +
       leg.venue.name +
       " " +
-      (leg.fee === null ? "Algebra" : leg.fee) +
+      (leg.fee ?? leg.venue.kind) +
       " " +
       tokenIn.symbol +
       "->" +
@@ -248,7 +237,7 @@ async function scanDirection(
 
   const firstQuotes = [...bestByVenue.values()];
 
-  if (firstQuotes.length < 2) {
+  if (firstQuotes.length === 0) {
     return null;
   }
 
@@ -395,12 +384,12 @@ async function scanPair(
       intermediateToken.symbol + ": " +
       bestRoute.firstLeg.venue.name + " (" +
       (bestRoute.firstLeg.fee === null
-        ? "Algebra"
+        ? bestRoute.firstLeg.venue.kind
         : bestRoute.firstLeg.fee) +
       ") -> " +
       bestRoute.secondLeg.venue.name + " (" +
       (bestRoute.secondLeg.fee === null
-        ? "Algebra"
+        ? bestRoute.secondLeg.venue.kind
         : bestRoute.secondLeg.fee) +
       ")"
     );
@@ -488,7 +477,7 @@ async function main() {
     await mapWithLimit(
       TOKEN_CANDIDATES,
       TOKEN_VERIFY_CONCURRENCY,
-      (token) => verifyToken(provider, token)
+      (token) => verifyToken(provider, token, blockTag)
     )
   ).filter(Boolean);
 
@@ -509,11 +498,11 @@ async function main() {
 
   await Promise.all(
     VENUES.map((venue) =>
-      hasCode(provider, venue.quoter, venue.name + " quoter")
+      hasCode(provider, venue.quoter ?? venue.router, venue.name + " quote target", blockTag)
     )
   );
 
-  await hasCode(provider, AAVE_POOL, "Aave V3 Pool");
+  await hasCode(provider, AAVE_POOL, "Aave V3 Pool", blockTag);
 
   const aave = new ethers.Contract(
     AAVE_POOL,
@@ -521,20 +510,14 @@ async function main() {
     provider
   );
 
-  const premiumBps = await aave.FLASHLOAN_PREMIUM_TOTAL();
+  const premiumBps = await aave.FLASHLOAN_PREMIUM_TOTAL({ blockTag });
 
   console.log(
     "Aave flash-loan premium: " + premiumBps + " bps"
   );
 
   const legs = buildLegs();
-  const pairs = [];
-
-  for (let i = 0; i < verified.length; i++) {
-    for (let j = i + 1; j < verified.length; j++) {
-      pairs.push([verified[i], verified[j]]);
-    }
-  }
+  const pairs = buildDiscoveryPairs(verified);
 
   console.log(
     "\n========== SCAN " +
@@ -624,7 +607,9 @@ async function main() {
   );
 }
 
-main()
+module.exports = { buildDiscoveryPairs, TOKEN_CANDIDATES, VENUES };
+
+if (require.main === module) main()
   .then(() => process.exit(0))
   .catch((error) => {
     console.error("Discovery failed:", error);

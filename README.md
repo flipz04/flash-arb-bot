@@ -125,11 +125,98 @@ The **Flash arb scan** workflow runs automatically every ~10 minutes (and you ca
 hand from the Actions tab). With `DRY_RUN=true`, check its logs — you'll see every trade size it
 checked and any opportunities found, with zero cost or risk.
 
-### 7. Go live (optional, real money)
+The scanner requires `DRY_RUN=true` and checks each transaction through
+simulation.
 
-Once you're comfortable with what you're seeing in simulation mode: fund your burner wallet with
-a small amount of real ETH on Arbitrum, set the `DRY_RUN` secret to `false`, and the next
-scheduled run will start submitting real transactions when it finds something profitable.
+## Read-only Arbitrum One scanner
+
+Set `SCAN_NETWORK=mainnet` and `ARBITRUM_RPC_URL` in your local environment,
+keep `DRY_RUN=true`, and run `npm run scan`. The catalog in
+`bot/mainnet-routes.js` compares Uniswap V3, Uniswap V2, Camelot Algebra, and
+SushiSwap V2 across seven WETH markets. WETH/USDC also includes the
+PancakeSwap V3 100 and 500 fee tiers. `npm run discover:mainnet` remains a
+broader quote-only scan that reports surplus before gas.
+
+Set `MAINNET_CONTRACT_ADDRESS` to an existing compatible Arbitrum One executor
+to qualify candidates after gas. On Arbitrum One, the qualifying rule is
+`netPnlUsd >= $0.01`. The scanner pins quotes, the Aave premium, Chainlink
+price and sequencer status, and Arbitrum gas estimation to one block.
+Swap quotes include venue
+fees. The scanner validates the complete calldata against the pinned block
+and checks the head before and after simulation. Mainnet quotes use two
+parallel Multicall batches of up to 32 calls each.
+Set `SCAN_QUOTE_BATCH_SIZE` to a value from 4 to 32 for your RPC provider.
+`SCAN_QUOTE_BATCH_CONCURRENCY` accepts 1–3. Use 1 for constrained endpoints.
+`SCAN_CONCURRENCY` limits candidate workers to 1–6 (default 3).
+`MAINNET_TRADE_SIZES` accepts up to eight distinct comma-separated WETH amounts.
+A failed mainnet quote batch stops that scan instead of retrying every quote
+individually.
+
+### Watch the Arbitrum One WETH/USDC pools for five minutes
+
+```bash
+ARBITRUM_RPC_URL=<http-rpc> ARBITRUM_WS_URL=<websocket-rpc> \
+  ARBITRUM_QUOTE_ON_WS=true \
+  node scripts/event-triggered-scan.js --watch 305
+```
+
+The watcher begins pinned quotes at the announced head and validates the
+canonical head after fee qualification. It compares the existing Uniswap V3
+and PancakeSwap V3 pools across the default three sizes. Provide a trusted,
+compatible `MAINNET_CONTRACT_ADDRESS` to evaluate the exact unsigned
+transaction with Nitro and an `eth_call`. With the address unset, the
+watcher can export modeled leads for fork replay. Mainnet qualification uses
+the final calldata's all-in NodeInterface estimate. The L1 component is
+already included in that total.
+Set `ARBITRUM_USE_LATEST_GATE=true` to compare against the prior timing gate.
+For RPC endpoints that support `eth_call` state overrides, run
+`npm run compile`, then set `ARBITRUM_SINGLE_CALL_QUOTES=true` on the same
+watch command. This runs both V3 quote legs in one read-only RPC call.
+
+Set `ARBITRUM_V3_SPOT_SCREEN=true` to enable single-call quotes with spot
+screening. The watcher skips a WETH/USDC route only when the pinned prices
+and fixed fees of the verified pools rule out a profitable exact-input
+round trip at any size. Other routes and unavailable spot reads use exact
+quotes. `spotPruned` counts the skipped sizes separately from `quoteCount`
+and `quoteFailures`. The exact fee and freshness checks still apply to
+candidates.
+
+Set `ARBITRUM_BATCH_QUOTE_INPUTS=true` to read the Aave premium and
+Chainlink ETH/USD and sequencer data in the same pinned call as the swaps.
+Use both flags for the optimized watcher. Compare exact quotes, spot
+screening alone, and spot screening with batched inputs on identical
+blocks by running `node scripts/benchmark-round-trip-quotes.js` with the
+same read-only RPC configuration. Pass block numbers to repeat a specific
+sample.
+
+Set `ARBITRUM_UNI_V3_FLASH_SWAP=true` on the read-only watcher to use the
+direct callback for focused routes that start on canonical Uniswap V3.
+This mode uses screened, batched quotes and a zero borrowing premium.
+For all-in fee pricing and unsigned simulation, provide the address of
+an existing trusted `UniV3FlashSwapExecutor` as `MAINNET_CONTRACT_ADDRESS`.
+With the address unset, direct observations report quotes only. The
+watcher uses Aave funding by default.
+
+For a receipt-backed replay, set `ARBITRUM_REPLAY_BLOCK` to a pinned Arbitrum
+One block, set `ARBITRUM_REPLAY_MARKET=USDC`, and run `npm run simulate:fork`
+against an archive RPC. `MAINNET_TRADE_SIZES` can select a different loan
+size for that replay. Leave the executor address unset to use the local
+runtime fixture.
+Set `ARBITRUM_REPLAY_BATCHED_QUOTES=true` and select a V3-only route to use
+screened, batched quotes in the fork replay. Use
+`ARBITRUM_REPLAY_UNI_V3_FLASH_SWAP=true` for direct funding.
+
+For a recorded watcher candidate, save its JSON observation to a file. Run
+the following twice with the recorded quote block and its immediate
+successor, keeping the same file for both:
+
+```bash
+ARBITRUM_REPLAY_CAPTURE_FILE=/path/to/observation.json \
+  ARBITRUM_REPLAY_BLOCK=<block> npm run simulate:fork
+```
+
+A modeled lead uses the isolated executor fixture. For a candidate captured
+with an existing executor, supply the same `MAINNET_CONTRACT_ADDRESS`.
 
 ## Configuring pairs & DEXs
 

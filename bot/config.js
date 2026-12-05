@@ -4,6 +4,8 @@ require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
 const { ethers } = require("ethers");
+const { buildMainnetRoutes, parseMainnetTradeSizes } = require("./mainnet-routes");
+const { MAINNET_QUOTE_BATCH_SIZE, MAINNET_MIN_PROFIT_USD } = require("./scanner");
 
 function optionalNumber(name, fallback) {
   const value = process.env[name];
@@ -56,15 +58,11 @@ function validateLeg(leg, expectedTokenOut, label) {
   }
 }
 
-function loadPairs() {
+function loadPairs(mainnet) {
   const pairsPath = path.join(__dirname, "Pairs.json");
-  let parsed;
-
-  try {
-    parsed = JSON.parse(fs.readFileSync(pairsPath, "utf8"));
-  } catch (err) {
-    throw new Error(`Could not read bot/Pairs.json: ${err.message}`);
-  }
+  const parsed = mainnet
+    ? buildMainnetRoutes(parseMainnetTradeSizes(process.env.MAINNET_TRADE_SIZES))
+    : JSON.parse(fs.readFileSync(pairsPath, "utf8"));
 
   if (!Array.isArray(parsed) || parsed.length === 0) {
     throw new Error("bot/Pairs.json must contain a non-empty array.");
@@ -120,8 +118,7 @@ function loadPairs() {
     validateLeg(pair.legBack, pair.borrowedToken.address, `${label}.legBack`);
   }
 
-  console.log(`Configuration source: ${pairsPath}`);
-  console.log(`Loaded ${parsed.length} route(s) from bot/Pairs.json.`);
+  console.log(`Loaded ${parsed.length} routes from ${mainnet ? "bot/mainnet-routes.js" : pairsPath}.`);
 
   return parsed;
 }
@@ -129,12 +126,11 @@ function loadPairs() {
 const dryRunValue = (process.env.DRY_RUN ?? "true").toLowerCase();
 
 if (dryRunValue !== "true") {
-  throw new Error("Safety stop: this Sepolia scanner requires DRY_RUN=true.");
+  throw new Error("Safety stop: this scanner requires DRY_RUN=true.");
 }
 
 const minProfitBufferNumber = optionalNumber("MIN_PROFIT_BUFFER_BPS", 5000);
 const slippageNumber = optionalNumber("SLIPPAGE_BPS", 50);
-const premiumNumber = optionalNumber("AAVE_FLASH_LOAN_PREMIUM_BPS", 5);
 
 if (!Number.isInteger(minProfitBufferNumber) || minProfitBufferNumber < 0 || minProfitBufferNumber > 10000) {
   throw new Error("MIN_PROFIT_BUFFER_BPS must be an integer from 0 to 10000.");
@@ -144,37 +140,56 @@ if (!Number.isInteger(slippageNumber) || slippageNumber < 0 || slippageNumber > 
   throw new Error("SLIPPAGE_BPS must be an integer from 0 to 10000.");
 }
 
-if (!Number.isInteger(premiumNumber) || premiumNumber < 0 || premiumNumber > 10000) {
-  throw new Error("AAVE_FLASH_LOAN_PREMIUM_BPS must be an integer from 0 to 10000.");
+const scanNetwork = process.env.SCAN_NETWORK || "sepolia";
+if (!["sepolia", "mainnet"].includes(scanNetwork)) {
+  throw new Error("SCAN_NETWORK must be sepolia or mainnet.");
 }
+const mainnet = scanNetwork === "mainnet";
+const rpcEnv = mainnet ? "ARBITRUM_RPC_URL" : "ARBITRUM_SEPOLIA_RPC_URL";
 
 const config = {
-  rpcUrl: process.env.ARBITRUM_SEPOLIA_RPC_URL || "",
+  rpcUrl: process.env[rpcEnv] || "",
+  chainId: mainnet ? 42161n : 421614n,
   dryRun: true,
   privateKey: undefined,
-  contractAddress: process.env.CONTRACT_ADDRESS,
+  contractAddress: (mainnet ? process.env.MAINNET_CONTRACT_ADDRESS : process.env.CONTRACT_ADDRESS) || undefined,
 
-  aaveFlashLoanPremiumBps: BigInt(premiumNumber),
-  minProfitUsd: optionalNumber("MIN_PROFIT_USD", 5),
+  minProfitUsd: mainnet ? MAINNET_MIN_PROFIT_USD : optionalNumber("MIN_PROFIT_USD", 0.02),
   minProfitBufferBps: BigInt(minProfitBufferNumber),
   slippageBps: BigInt(slippageNumber),
 
-  gasLimitEstimate: BigInt(optionalNumber("GAS_LIMIT_ESTIMATE", 700000)),
   gasPriceBufferPct: optionalNumber("GAS_PRICE_BUFFER_PCT", 20),
 
-  pairs: loadPairs(),
+  scanConcurrency: optionalNumber("SCAN_CONCURRENCY", 3),
+  scanQuoteBatchSize: optionalNumber("SCAN_QUOTE_BATCH_SIZE", MAINNET_QUOTE_BATCH_SIZE),
+  scanQuoteBatchConcurrency: optionalNumber("SCAN_QUOTE_BATCH_CONCURRENCY", 2),
+  pairs: loadPairs(mainnet),
 };
 
 if (!config.rpcUrl) {
-  throw new Error("ARBITRUM_SEPOLIA_RPC_URL is required.");
+  throw new Error(`${rpcEnv} is required.`);
 }
 
-if (config.minProfitUsd < 0 || config.gasPriceBufferPct < 0) {
-  throw new Error("Profit and gas settings cannot be negative.");
+if (config.minProfitUsd < 0) {
+  throw new Error("MIN_PROFIT_USD cannot be negative.");
 }
 
-if (config.gasLimitEstimate <= 0n) {
-  throw new Error("GAS_LIMIT_ESTIMATE must be positive.");
+if (!Number.isSafeInteger(config.gasPriceBufferPct) || config.gasPriceBufferPct < 0) {
+  throw new Error("GAS_PRICE_BUFFER_PCT must be a nonnegative integer.");
+}
+
+if (!Number.isInteger(config.scanConcurrency) || config.scanConcurrency < 1 || config.scanConcurrency > 6) {
+  throw new Error("SCAN_CONCURRENCY must be an integer from 1 to 6.");
+}
+
+if (!Number.isInteger(config.scanQuoteBatchConcurrency) ||
+  config.scanQuoteBatchConcurrency < 1 || config.scanQuoteBatchConcurrency > 3) {
+  throw new Error("SCAN_QUOTE_BATCH_CONCURRENCY must be an integer from 1 to 3.");
+}
+
+if (!Number.isInteger(config.scanQuoteBatchSize) || config.scanQuoteBatchSize < 4 ||
+    config.scanQuoteBatchSize > MAINNET_QUOTE_BATCH_SIZE) {
+  throw new Error(`SCAN_QUOTE_BATCH_SIZE must be an integer from 4 to ${MAINNET_QUOTE_BATCH_SIZE}.`);
 }
 
 module.exports = config;

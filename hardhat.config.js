@@ -6,6 +6,7 @@ const {
   ARBITRUM_SEPOLIA_RPC_URL,
   PRIVATE_KEY,
   FORK_ARBITRUM,
+  ARBITRUM_REPLAY_BLOCK,
 } = process.env;
 
 const accounts = PRIVATE_KEY ? [PRIVATE_KEY] : [];
@@ -22,6 +23,14 @@ if (FORK_ARBITRUM === "true") {
   hardhatNetwork.forking = {
     url: ARBITRUM_RPC_URL,
   };
+  if (ARBITRUM_REPLAY_BLOCK !== undefined) {
+    const blockNumber = Number(ARBITRUM_REPLAY_BLOCK);
+    if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) {
+      throw new Error("ARBITRUM_REPLAY_BLOCK must be a positive block number.");
+    }
+    hardhatNetwork.forking.blockNumber = blockNumber;
+    hardhatNetwork.throwOnTransactionFailures = false;
+  }
 }
 
 /** @type import('hardhat/config').HardhatUserConfig */

@@ -51,7 +51,7 @@ function buildParams(opportunity, config) {
     leg2: buildLeg(pair.legBack, finalOut, config.slippageBps),
     minProfit:
       (grossProfit * config.minProfitBufferBps) / BPS_DENOMINATOR,
-    deadline: Math.floor(Date.now() / 1000) + 300,
+    deadline: config.transactionDeadline ?? Math.floor(Date.now() / 1000) + 300,
   };
 }
 
@@ -68,44 +68,26 @@ async function simulateArbitrage({ opportunity, provider, config, params }) {
     };
   }
 
-  const contract = new ethers.Contract(
-    config.contractAddress,
-    SIMULATION_ABI,
-    provider
-  );
-
   try {
-    const owner = await contract.owner();
-
-    // Simulate the complete transaction through eth_call.
-    // No transaction is broadcast and no blockchain state is saved.
-    await contract.startArbitrage.staticCall(
-      pair.borrowedToken.address,
-      amountIn,
-      params,
-      { from: owner }
-    );
+    const blockTag = opportunity.quoteBlockNumber;
+    if (opportunity.transaction) {
+      if (opportunity.transaction.to.toLowerCase() !== config.contractAddress.toLowerCase()) {
+        throw new Error("Prepared transaction target differs from the configured executor.");
+      }
+      await provider.call({ ...opportunity.transaction, blockTag });
+    } else {
+      const contract = new ethers.Contract(config.contractAddress, SIMULATION_ABI, provider);
+      const owner = await contract.owner({ blockTag });
+      await contract.startArbitrage.staticCall(
+        pair.borrowedToken.address, amountIn, params, { from: owner, blockTag }
+      );
+    }
 
     console.log(
       "  [FULL SIMULATION PASSED] Aave flash loan, both swaps, repayment, and profit check succeeded."
     );
 
-    let gasEstimate = null;
-
-    try {
-      gasEstimate = await contract.startArbitrage.estimateGas(
-        pair.borrowedToken.address,
-        amountIn,
-        params,
-        { from: owner }
-      );
-
-      console.log(`  [SIMULATED GAS] ${gasEstimate.toString()} units`);
-    } catch (err) {
-      console.log(
-        `  [GAS ESTIMATE UNAVAILABLE] ${getErrorMessage(err)}`
-      );
-    }
+    const gasEstimate = opportunity.gasCosts?.gasEstimate ?? null;
 
     return {
       submitted: false,
@@ -130,13 +112,13 @@ async function simulateArbitrage({ opportunity, provider, config, params }) {
 
 async function maybeExecute({ opportunity, provider, config }) {
   const { pair, amountIn, grossProfit } = opportunity;
-  const params = buildParams(opportunity, config);
+  const params = opportunity.params ?? buildParams(opportunity, config);
 
   if (config.dryRun) {
     const netProfit =
       opportunity.netProfitUsd == null
         ? ""
-        : ` (~$${opportunity.netProfitUsd.toFixed(2)} estimated net of gas)`;
+        : ` (~$${opportunity.netPnlUsd ?? opportunity.netProfitUsd} estimated net of gas)`;
 
     console.log(
       `  [DRY RUN] testing ${ethers.formatUnits(
@@ -224,4 +206,4 @@ async function maybeExecute({ opportunity, provider, config }) {
   }
 }
 
-module.exports = { maybeExecute };
+module.exports = { buildParams, maybeExecute };

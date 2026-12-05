@@ -1,15 +1,23 @@
-const { ethers } = require("hardhat");
+const { ethers, network: hardhatNetwork } = require("hardhat");
+const { writeFileSync } = require("node:fs");
 const { quoteMany } = require("../bot/prices");
+const { priceGas } = require("../bot/arbitrum-gas");
+const { buildMainnetRoutes, parseMainnetTradeSizes, UNISWAP_V3 } = require("../bot/mainnet-routes");
+const { scanPairs, getEthUsdPrice, readGasComponents } = require("../bot/scanner");
+const { replayReceipt } = require("./replay-receipt");
+const { replayNextBlock } = require("./replay-next-block");
+const { replayCaptured } = require("./replay-captured");
+const { createRoundTripQuotes } = require("./round-trip-quotes");
 
 const RPC = process.env.ARBITRUM_RPC_URL;
 const RUN_MS = 6 * 60 * 1000;
 const PAUSE_MS = 5_000;
 const RPC_TIMEOUT_MS = 25_000;
 const QUOTE_BATCH_SIZE = 4;
+const toJson = (_, value) => typeof value === "bigint" ? value.toString() : value;
 
 const BPS = 10_000n;
 const SLIPPAGE_BPS = 50n;
-const GAS_SAFETY_BPS = 12_000n;
 
 const AAVE_PROVIDER = "0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb";
 const AAVE_POOL = "0x794a61358d6845594f94dc1db02a252b5b4814ad";
@@ -276,6 +284,7 @@ async function estimateFullTransaction(
   liveProvider,
   executor,
   route,
+  sourceBlock,
   deadline
 ) {
   checkTime(deadline);
@@ -289,7 +298,7 @@ async function estimateFullTransaction(
   const params = {
     leg1: route.leg1,
     leg2: route.leg2,
-    minProfit: 0n,
+    minProfit: 1n,
     deadline: BigInt(block.timestamp + 90),
   };
 
@@ -325,7 +334,8 @@ async function estimateFullTransaction(
     node.gasEstimateL1Component(
       await executor.getAddress(),
       false,
-      transaction.data
+      transaction.data,
+      { blockTag: sourceBlock, from: await executor.runner.getAddress() }
     ),
     deadline,
     "L1 data gas estimate"
@@ -333,37 +343,18 @@ async function estimateFullTransaction(
 
   const l1GasUnits = l1.gasEstimateForL1;
   const baseFee = l1.baseFee;
+  if (l1GasUnits <= 0n || l1.l1BaseFeeEstimate <= 0n) throw new Error("Posting fee unavailable.");
 
-  const feeData = await withinDeadline(
-    liveProvider.getFeeData(),
-    deadline,
-    "Live gas price"
-  );
-
-  const gasPrice = feeData.gasPrice ?? baseFee;
-
-  if (gasPrice <= 0n) {
-    throw new Error("Could not obtain a valid Arbitrum gas price.");
-  }
-
-  const totalGasUnits = executionGas + l1GasUnits;
-  const rawL2CostWei = executionGas * gasPrice;
-  const rawL1CostWei = l1GasUnits * gasPrice;
-  const rawTotalCostWei = rawL2CostWei + rawL1CostWei;
-
-  const bufferedTotalCostWei =
-    (rawTotalCostWei * GAS_SAFETY_BPS + BPS - 1n) / BPS;
-
+  const costs = priceGas({ l2GasUnits: executionGas, l1GasUnits, baseFee, bufferBps: 10000n });
   return {
     executionGas,
     l1GasUnits,
-    totalGasUnits,
+    totalGasUnits: executionGas + l1GasUnits,
     baseFee,
-    gasPrice,
-    rawL2CostWei,
-    rawL1CostWei,
-    rawTotalCostWei,
-    bufferedTotalCostWei,
+    gasPrice: baseFee,
+    rawL2CostWei: costs.rawL2CostWei,
+    rawL1CostWei: costs.rawL1CostWei,
+    rawTotalCostWei: costs.rawL2CostWei + costs.rawL1CostWei,
   };
 }
 
@@ -404,6 +395,206 @@ async function convertGasToBorrowToken(
   );
 }
 
+async function installForkExecutor(fork, signer, timestamp, uniV3FlashSwap) {
+  // Simulate constructor initcode to resolve the Aave immutables. Install
+  // only the returned runtime and its constructor storage on Hardhat.
+  const owner = await signer.getAddress();
+  const target = "0x000000000000000000000000000000000000a4b1";
+  if (await fork.getCode(target) !== "0x" || await fork.getTransactionCount(target) !== 0) {
+    throw new Error("Local replay fixture address is already occupied.");
+  }
+  // EDR cannot execute calls on the original Arbitrum historical block.
+  // Mine an empty local block before simulating the constructor.
+  await fork.send("evm_setNextBlockTimestamp", [timestamp + 1]);
+  await fork.send("evm_mine", []);
+  const contractName = uniV3FlashSwap ? "UniV3FlashSwapExecutor" : "FlashArbExecutor";
+  const factory = await ethers.getContractFactory(contractName, signer);
+  const args = uniV3FlashSwap ? [AAVE_PROVIDER, owner, UNISWAP_V3.factory] : [AAVE_PROVIDER, owner];
+  const init = await factory.getDeployTransaction(...args);
+  const runtime = await fork.call({ ...init, from: owner });
+  if (runtime === "0x") throw new Error("Executor constructor simulation returned no runtime.");
+  await fork.send("hardhat_setCode", [target, runtime]);
+  // OpenZeppelin Ownable._owner at slot zero and ReentrancyGuard.NOT_ENTERED.
+  await fork.send("hardhat_setStorageAt", [target, "0x0", ethers.zeroPadValue(owner, 32)]);
+  await fork.send("hardhat_setStorageAt", [
+    target, "0x9b779b17422d0df92223018b32b4d1fa46e071723d6817e2486d003becc55f00",
+    ethers.zeroPadValue("0x01", 32),
+  ]);
+  await fork.send("evm_setNextBlockTimestamp", [timestamp + 2]);
+  await fork.send("evm_mine", []);
+  const fixture = factory.attach(target);
+  if (await fixture.owner() !== owner || (await fixture.POOL()).toLowerCase() !== AAVE_POOL) {
+    throw new Error("Fork executor storage or Aave wiring did not initialize.");
+  }
+  return target;
+}
+
+async function replayScannerBlock(sourceBlock) {
+  if (hardhatNetwork.name !== "hardhat" || process.env.FORK_ARBITRUM !== "true") {
+    throw new Error("Safety stop: scanner replay requires the in-process Hardhat fork.");
+  }
+  const fork = ethers.provider;
+  const request = new ethers.FetchRequest(RPC);
+  request.timeout = RPC_TIMEOUT_MS;
+  const live = new ethers.JsonRpcProvider(request);
+  try {
+    const source = await live.getBlock(sourceBlock);
+    const pinned = await fork.getBlock("latest");
+    if ((await live.getNetwork()).chainId !== 42161n || !source || pinned.hash !== source.hash) {
+      throw new Error("Fork does not match the requested Arbitrum One source block.");
+    }
+
+    let signer;
+    let target = process.env.MAINNET_CONTRACT_ADDRESS;
+    const existing = Boolean(target);
+    const uniV3FlashSwap = process.env.ARBITRUM_REPLAY_UNI_V3_FLASH_SWAP === "true";
+    if (uniV3FlashSwap) {
+      if (existing || process.env.ARBITRUM_REPLAY_NEXT_BLOCK === "true") {
+        throw new Error("Direct flash swaps require their isolated fork fixture.");
+      }
+      const quoter = new ethers.Contract(UNISWAP_V3.quoter, ["function factory() view returns (address)"], live);
+      if (await quoter.factory({ blockTag: sourceBlock }) !== ethers.getAddress(UNISWAP_V3.factory)) {
+        throw new Error("The direct swap factory differs from the first-leg quote factory.");
+      }
+    }
+    if (existing) {
+      if (await fork.getCode(target) === "0x") throw new Error("Executor has no code at source block.");
+      const executor = await ethers.getContractAt("FlashArbExecutor", target);
+      if (ethers.getAddress(await executor.POOL()) !== ethers.getAddress(AAVE_POOL)) {
+        throw new Error("Executor is wired to a different Aave pool.");
+      }
+      const owner = await executor.owner();
+      if (owner === ethers.ZeroAddress) throw new Error("Executor has no owner.");
+      await fork.send("hardhat_impersonateAccount", [owner]);
+      await fork.send("hardhat_setBalance", [owner, ethers.toQuantity(ethers.parseEther("10"))]);
+      signer = await ethers.getSigner(owner);
+    } else {
+      [signer] = await ethers.getSigners();
+      target = await installForkExecutor(fork, signer, source.timestamp, uniV3FlashSwap);
+    }
+    const quoteBlockNumber = await fork.getBlockNumber();
+    const node = new ethers.Contract(NODE_INTERFACE, NODE_ABI, live);
+    const gasInfo = new ethers.Contract("0x000000000000000000000000000000000000006C", [
+      "function getL1BaseFeeEstimate() view returns (uint256)",
+    ], live);
+    const l1Price = await gasInfo.getL1BaseFeeEstimate({ blockTag: sourceBlock });
+    const readL1 = async ({ to, from, data }) => {
+      const fee = await node.gasEstimateL1Component(to, false, data, { from, blockTag: sourceBlock });
+      if (fee.gasEstimateForL1 === 0n || fee.baseFee <= 0n || l1Price === 0n || fee.l1BaseFeeEstimate !== l1Price) {
+        throw new Error("Unverified L1 posting fee at the Arbitrum source block.");
+      }
+      return fee;
+    };
+    const getGasComponents = async (_provider, transaction) => {
+      if (existing) return readGasComponents(live, transaction, sourceBlock);
+      const [execution, fee] = await Promise.all([fork.estimateGas(transaction), readL1(transaction)]);
+      return {
+        baseFee: fee.baseFee,
+        l1BaseFeeEstimate: fee.l1BaseFeeEstimate,
+        gasEstimateForL1: fee.gasEstimateForL1,
+        gasEstimate: execution + fee.gasEstimateForL1,
+      };
+    };
+    if (process.env.ARBITRUM_REPLAY_CAPTURE_FILE) {
+      await replayCaptured({ file: process.env.ARBITRUM_REPLAY_CAPTURE_FILE, fork, live, sourceBlock, target, signer, readL1 });
+      return;
+    }
+    if (process.env.ARBITRUM_REPLAY_NEXT_BLOCK === "true") {
+      if (existing) throw new Error("Exact regression replay requires the isolated executor fixture.");
+      await replayNextBlock({ fork, live, sourceBlock, target, signer, readL1 });
+      return;
+    }
+    const ethUsdPrice = await getEthUsdPrice(live, 42161n, sourceBlock, source.timestamp);
+    const selectedMarket = process.env.ARBITRUM_REPLAY_MARKET;
+    const selectedRoute = process.env.ARBITRUM_REPLAY_ROUTE;
+    const pairs = buildMainnetRoutes(parseMainnetTradeSizes(process.env.MAINNET_TRADE_SIZES))
+      .filter(({ intermediateToken, label }) =>
+        (!selectedMarket || intermediateToken.symbol === selectedMarket) &&
+        (!selectedRoute || label === selectedRoute)
+      );
+    const eligiblePairs = uniV3FlashSwap ? pairs.filter(({ legOut }) => legOut.router === UNISWAP_V3.router) : pairs;
+    if (!eligiblePairs.length) throw new Error("Replay filters must identify a configured market and route.");
+    const batchQuoteInputs = process.env.ARBITRUM_REPLAY_BATCHED_QUOTES === "true";
+    if (batchQuoteInputs && eligiblePairs.some(({ legOut, legBack }) =>
+      legOut.kind !== "V3" || legBack.kind !== "V3")) {
+      throw new Error("Batched replay requires a V3-only route.");
+    }
+    const quoteRoundTrips = batchQuoteInputs ? createRoundTripQuotes(
+      live, require("../artifacts/contracts/research/RoundTripQuoter.sol/RoundTripQuoter.json"),
+      { spotScreen: true, batchInputs: true, uniV3FlashSwap }
+    ) : undefined;
+
+    const results = await scanPairs({
+      // The fixture installation does not change market state. Batch quotes
+      // against the source block to avoid fetching pool storage slot by slot.
+      provider: fork, quoteProvider: live, sourceQuoteBlock: sourceBlock,
+      pairs: eligiblePairs, quoteBlockNumber, getGasComponents,
+      quoteRoundTrips, batchQuoteInputs, quoteBlockTimestamp: source.timestamp,
+      ethUsdPrice, prepareRejectingReplay: true,
+      config: {
+        chainId: 42161n, contractAddress: target, uniV3FlashSwap,
+        slippageBps: 50n, minProfitBufferBps: 0n, transactionDeadline: source.timestamp + 300,
+      },
+    });
+    const opportunity = results.find((result) => result.isOpportunity);
+    const rejecting = results.find((result) => result.transaction && result.grossProfit < 0n);
+    const exportFile = process.env.ARBITRUM_REPLAY_RESULTS_FILE;
+    const qualified = results.filter((result) => result.isOpportunity);
+    const captures = [];
+    console.log("SCANNER_REPLAY_SCAN", JSON.stringify({
+      sourceBlock, quoteBlockNumber, target, existing, uniV3FlashSwap, candidates: results.length,
+      quoteErrors: results.filter((result) => result.error).length,
+      bestQuotedNetUsd: opportunity?.netProfitUsd ?? null,
+      positiveBeforeGas: results.filter((result) => result.grossProfit > 0n).length,
+      profitableCandidates: qualified.length,
+      ethUsdPrice,
+      sender: await signer.getAddress(),
+    }));
+    const selected = exportFile && qualified.length ? qualified : [opportunity];
+    for (const [kind, candidate] of [
+      ...selected.map((row) => ["qualified", row]), ["rejecting", rejecting],
+    ]) {
+      if (!candidate) {
+        console.log("SCANNER_REPLAY_SKIPPED", kind, "No matching scanner candidate.");
+        continue;
+      }
+      if (!candidate.pair.borrowedToken.isWeth) throw new Error("Replay expects a WETH candidate.");
+      const snapshot = await fork.send("evm_snapshot", []);
+      try {
+        const previous = await fork.getBlock("latest");
+        await fork.send("evm_setNextBlockTimestamp", [previous.timestamp + 1]);
+        const outcome = await replayReceipt({ candidate, signer, readL1 });
+        const record = {
+          kind, sourceBlock, route: candidate.pair.label, size: candidate.tradeSizeHuman,
+          outFee: candidate.legOutFee, backFee: candidate.legBackFee,
+          finalOut: candidate.finalOut, quotedSurplus: candidate.grossProfit, minProfit: candidate.params.minProfit,
+          scannerNetUsd: candidate.netProfitUsd,
+          calldataHash: ethers.keccak256(candidate.transaction.data), ...outcome,
+        };
+        console.log("SCANNER_REPLAY_RECEIPT", JSON.stringify(record, toJson));
+        if (kind === "qualified") {
+          captures.push({
+            quoteBlock: sourceBlock,
+            economics: { transaction: candidate.transaction, quoteHash: source.hash, profitable: true },
+            receipt: record,
+          });
+        }
+        if ((kind === "rejecting" && (outcome.status !== 0 || !outcome.rejection?.includes("NOT_PROFITABLE"))) ||
+            (kind === "qualified" && (outcome.status !== 1 || outcome.estimatedNetWei <= 0n))) {
+          throw new Error("Fork receipt did not meet the expected replay outcome.");
+        }
+      } finally {
+        await fork.send("evm_revert", [snapshot]);
+      }
+    }
+    if (exportFile) {
+      writeFileSync(exportFile, JSON.stringify(captures, toJson, 2) + "\n", { flag: "wx", mode: 0o600 });
+    }
+  } finally {
+    live.destroy();
+  }
+}
+
 async function main() {
   const started = Date.now();
   const deadline = started + RUN_MS;
@@ -425,7 +616,7 @@ async function main() {
   console.log("Venues: Uniswap V3 and Camelot V3.");
   console.log("Uniswap fee tiers: 500 and 3000.");
   console.log("Gas includes L2 execution and estimated L1 data cost.");
-  console.log("A 20% gas-cost safety buffer is applied.");
+  console.log("Unpinned research estimates use fork L2 gas and a separate L1 posting estimate.");
   console.log("Quote batch size:", QUOTE_BATCH_SIZE);
   console.log("Quote fallback is bounded by individual request timeouts.");
   console.log("Started:", new Date(started).toISOString());
@@ -433,6 +624,10 @@ async function main() {
   try {
     if (!RPC) {
       throw new Error("ARBITRUM_RPC_URL is required.");
+    }
+
+    if (hardhatNetwork.name !== "hardhat" || process.env.FORK_ARBITRUM !== "true") {
+      throw new Error("Safety stop: the simulator requires the local Hardhat Arbitrum fork.");
     }
 
     const forkProvider = ethers.provider;
@@ -487,7 +682,7 @@ async function main() {
         );
 
         const premiumBps = await withinDeadline(
-          aave.FLASHLOAN_PREMIUM_TOTAL(),
+          aave.FLASHLOAN_PREMIUM_TOTAL({ blockTag: block }),
           deadline,
           "Aave flash-loan premium"
         );
@@ -559,6 +754,7 @@ async function main() {
                   liveProvider,
                   executor,
                   route,
+                  block,
                   deadline
                 );
 
@@ -566,7 +762,7 @@ async function main() {
 
                 const gasInBorrowToken = await convertGasToBorrowToken(
                   forkProvider,
-                  costs.bufferedTotalCostWei,
+                  costs.rawTotalCostWei,
                   borrow,
                   block,
                   deadline
@@ -630,12 +826,8 @@ async function main() {
                     costs.rawL1CostWei
                   ),
 
-                  totalGasCostETHBeforeBuffer: ethers.formatEther(
+                  totalGasCostETH: ethers.formatEther(
                     costs.rawTotalCostWei
-                  ),
-
-                  totalGasCostETHWith20PercentBuffer: ethers.formatEther(
-                    costs.bufferedTotalCostWei
                   ),
 
                   gasCostInBorrowToken: ethers.formatUnits(
@@ -649,8 +841,8 @@ async function main() {
                   ),
 
                   status: net > 0n
-                    ? "POSITIVE_AFTER_BUFFERED_GAS"
-                    : "NOT_PROFITABLE_AFTER_BUFFERED_GAS",
+                    ? "POSITIVE_RESEARCH_ESTIMATE"
+                    : "NONPOSITIVE_RESEARCH_ESTIMATE",
                 }));
               } catch (error) {
                 if (error instanceof TimeLimitReached) {
@@ -678,7 +870,7 @@ async function main() {
           positiveBeforeGas: roundCandidates,
           totalCandidates: candidates,
           fullSimulations: simulations,
-          positiveAfterBufferedGas: positiveAfterGas,
+          positiveResearchEstimates: positiveAfterGas,
           rejectedOrUnprofitable,
         }));
 
@@ -734,7 +926,7 @@ async function main() {
       rounds: round,
       positiveBeforeGas: candidates,
       fullSimulations: simulations,
-      positiveAfterBufferedGas: positiveAfterGas,
+      positiveResearchEstimates: positiveAfterGas,
       rejectedOrUnprofitable,
       durationMinutes: ((Date.now() - started) / 60000).toFixed(2),
       durationSeconds: ((Date.now() - started) / 1000).toFixed(1),
@@ -746,7 +938,11 @@ async function main() {
   }
 }
 
-main().catch(error => {
+const replayBlock = process.env.ARBITRUM_REPLAY_BLOCK;
+if (!replayBlock && process.env.ARBITRUM_REPLAY_CAPTURE_FILE) {
+  throw new Error("ARBITRUM_REPLAY_CAPTURE_FILE requires a pinned ARBITRUM_REPLAY_BLOCK.");
+}
+(replayBlock ? replayScannerBlock(Number(replayBlock)) : main()).catch(error => {
   console.error("UNHANDLED_SIMULATION_ERROR:", error);
   process.exitCode = 1;
 });

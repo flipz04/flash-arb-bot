@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const { ethers } = require("hardhat");
+const { replayReceipt } = require("../scripts/replay-receipt");
 
 const DEX_KIND = { V2: 0, V3: 1 };
 const RATE_1_TO_1 = ethers.parseEther("1"); // 1e18 fixed-point scale used by MockRouter
@@ -88,6 +89,41 @@ describe("FlashArbExecutor", function () {
     const ownerBalanceAfter = await borrowToken.balanceOf(owner.address);
     expect(ownerBalanceAfter - ownerBalanceBefore).to.equal(expectedProfit);
     expect(await borrowToken.balanceOf(await executor.getAddress())).to.equal(0);
+  });
+
+  it("reconciles the fork receipt payout and counts the posting fee once", async function () {
+    const { owner, borrowToken, midToken, executor, routerA, routerB } = await deployFixture();
+    const asset = await borrowToken.getAddress();
+    const middle = await midToken.getAddress();
+    const target = await executor.getAddress();
+    const amount = ethers.parseEther("10");
+    await routerA.setRate(asset, middle, RATE_1_TO_1);
+    await routerB.setRate(middle, asset, ethers.parseEther("1.02"));
+    const params = buildParams({
+      routerA: await routerA.getAddress(), routerB: await routerB.getAddress(),
+      midToken: middle, minProfit: ethers.parseEther("0.1"),
+      deadline: (await ethers.provider.getBlock("latest")).timestamp + 60,
+    });
+    params.leg2.tokenOut = asset;
+    const data = executor.interface.encodeFunctionData("startArbitrage", [asset, amount, params]);
+    const candidate = {
+      transaction: { from: owner.address, to: target, data },
+      premium: ethers.parseEther("0.005"),
+    };
+    const outcome = await replayReceipt({
+      candidate, signer: owner, readL1: async (transaction) => {
+        expect(transaction).to.deep.equal(candidate.transaction);
+        return { gasEstimateForL1: 200n, baseFee: 100n };
+      },
+    });
+    expect(outcome.status).to.equal(1);
+    expect(outcome.measuredPayout).to.equal(ethers.parseEther("0.195"));
+    expect(outcome.premium).to.equal(candidate.premium);
+    expect(outcome.l1FeeWei).to.equal(20000n);
+    expect(outcome.totalFeesWei).to.equal(outcome.executionGas * 100n + 20000n);
+    expect(outcome.estimatedNetWei).to.equal(outcome.measuredPayout - outcome.totalFeesWei);
+    await expect(replayReceipt({ candidate, signer: (await ethers.getSigners())[1] }))
+      .to.be.rejectedWith("Fork signer does not match");
   });
 
   it("reverts the whole flash loan when the round trip is not profitable enough", async function () {

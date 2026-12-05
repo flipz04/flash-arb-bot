@@ -1,12 +1,11 @@
 
 const { ethers } = require("ethers");
 const config = require("./config");
-const { getEthUsdPrice, scanPair } = require("./scanner");
+const { scanPairs, checkMainnetExecutor } = require("./scanner");
 const { quoteLeg } = require("./prices");
 const { maybeExecute } = require("./executor");
 const { ERC20_ABI } = require("./abis");
-
-const EXPECTED_CHAIN_ID = 421614n;
+const { simulateWhileFresh } = require("./freshness");
 
 async function requireContractCode(provider, address, label) {
   const code = await provider.getCode(address);
@@ -164,7 +163,7 @@ function printConfiguration() {
   console.log("\n========== LOADED CONFIGURATION ==========");
 
   console.log(`DRY_RUN: ${config.dryRun}`);
-  console.log("Pair file: bot/Pairs.json");
+  console.log(`Minimum net profit: $${config.minProfitUsd}`);
   console.log(`Routes: ${config.pairs.length}`);
 
   for (const pair of config.pairs) {
@@ -212,110 +211,110 @@ async function main() {
 
   console.log("SIMULATION MODE: no transactions will be submitted.");
 
-  printConfiguration();
+  if (config.chainId === 421614n) printConfiguration();
 
-  const provider = new ethers.JsonRpcProvider(config.rpcUrl);
+  const mainnet = config.chainId === 42161n;
+  const provider = new ethers.JsonRpcProvider(config.rpcUrl, undefined,
+    mainnet ? { cacheTimeout: -1, staticNetwork: true } : {});
   const network = await provider.getNetwork();
 
   console.log(`Connected chain ID: ${network.chainId}`);
 
-  if (network.chainId !== EXPECTED_CHAIN_ID) {
+  if (network.chainId !== config.chainId) {
     throw new Error(
-      `Wrong chain. Expected Arbitrum Sepolia (421614), got ${network.chainId}.`
+      `Wrong chain. Expected Arbitrum chain ${config.chainId}, got ${network.chainId}.`
     );
   }
 
-  console.log("\n========== ON-CHAIN PREFLIGHT ==========");
-
-  const ethUsdPrice = await getEthUsdPrice(provider);
-
-  if (!Number.isFinite(ethUsdPrice) || ethUsdPrice <= 0) {
-    throw new Error("Chainlink returned an invalid ETH/USD price.");
+  if (config.chainId === 421614n) {
+    for (const pair of config.pairs) await preflightPair(provider, pair);
   }
-
-  console.log(`Sepolia Chainlink ETH/USD verified: $${ethUsdPrice.toFixed(2)}`);
-
-  for (const pair of config.pairs) {
-    await preflightPair(provider, pair);
+  if (!config.contractAddress) {
+    console.log("Executor address missing. Scan will report quotes without net-profit qualification.");
+  } else if (mainnet) {
+    await checkMainnetExecutor(provider, config.contractAddress);
   }
-
-  console.log("\n========== PREFLIGHT PASSED ==========\n");
-
-  const feeData = await provider.getFeeData();
-  const gasPriceWei = feeData.gasPrice ?? feeData.maxFeePerGas ?? 0n;
-
-  if (gasPriceWei <= 0n) {
-    throw new Error("Could not obtain a valid gas price from Arbitrum Sepolia.");
-  }
-
-  console.log(
-    `Gas price: ${ethers.formatUnits(gasPriceWei, "gwei")} gwei`
-  );
 
   let scanned = 0;
   let opportunities = 0;
+  let freshSimulations = 0;
   let submitted = 0;
 
-  for (const pair of config.pairs) {
-    console.log(`\nScanning ${pair.label} ...`);
+  const quoted = mainnet ? await provider.getBlock("latest") : null;
+  if (mainnet && !quoted?.hash) throw new Error("Latest Arbitrum One header unavailable.");
+  const results = await scanPairs({
+    provider, pairs: config.pairs, config, quoteBlockNumber: quoted?.number, quoteBlockTimestamp: quoted?.timestamp,
+  });
+  let quoteErrors = 0;
+  let stale = false;
+  for (const result of results) {
+    const { pair } = result;
+    scanned += 1;
 
-    const results = await scanPair({
-      provider,
-      pair,
-      config,
-      gasPriceWei,
-      ethUsdPrice,
-    });
+    const feeLabel =
+      ` [out ${result.legOutFee ?? "-"} / back ${result.legBackFee ?? "-"}]`;
 
-    for (const result of results) {
-      scanned += 1;
+    if (result.error) {
+      quoteErrors += 1;
+      if (quoteErrors > 20) continue;
+      console.log(
+        `  ${pair.label} · ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: ERROR - ${result.error}`
+      );
+      continue;
+    }
 
-      const feeLabel =
-        ` [out ${result.legOutFee ?? "-"} / back ${result.legBackFee ?? "-"}]`;
+    const gross = ethers.formatUnits(
+      result.grossProfit,
+      pair.borrowedToken.decimals
+    );
 
-      if (result.error) {
-        console.log(
-          `  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: ERROR - ${result.error}`
-        );
-        continue;
+    const net =
+      result.netProfitUsd === null
+        ? "USD net unavailable"
+        : `net $${result.netPnlUsd}`;
+
+    const premium = ethers.formatUnits(result.premium, pair.borrowedToken.decimals);
+    const gas = result.gasCosts
+      ? `L2 gas $${result.gasCosts.l2ExecutionCostUsd.toFixed(4)}, L1 data $${result.gasCosts.l1DataCostUsd.toFixed(4)}; `
+      : "";
+
+    console.log(
+      `  ${pair.label} · ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: ` +
+        `gross ${gross} ${pair.borrowedToken.symbol} after premium ${premium}; ${gas}${net}` +
+        (result.isOpportunity ? " -> POSITIVE PINNED ESTIMATE" : "")
+    );
+
+    if (result.isOpportunity) {
+      opportunities += 1;
+
+      if (stale) continue;
+      const simulate = () => maybeExecute({ opportunity: result, provider, config });
+      let outcome;
+      if (quoted) {
+        const checked = await simulateWhileFresh({ provider, quoted, simulate });
+        if (!checked.fresh) {
+          stale = true;
+          console.log(`  [STALE] Block ${quoted.number} lost freshness. Skipping further simulations for this scan.`);
+          continue;
+        }
+        outcome = checked.outcome;
+        if (outcome.simulationPassed) freshSimulations++;
+      } else {
+        outcome = await simulate();
       }
 
-      const gross = ethers.formatUnits(
-        result.grossProfit,
-        pair.borrowedToken.decimals
-      );
-
-      const net =
-        result.netProfitUsd === null
-          ? "USD net unavailable"
-          : `net $${result.netProfitUsd.toFixed(4)}`;
-
-      console.log(
-        `  ${result.tradeSizeHuman} ${pair.borrowedToken.symbol}${feeLabel}: ` +
-          `gross ${gross} ${pair.borrowedToken.symbol}; ${net}` +
-          (result.isOpportunity ? " -> OPPORTUNITY" : "")
-      );
-
-      if (result.isOpportunity) {
-        opportunities += 1;
-
-        const outcome = await maybeExecute({
-          opportunity: result,
-          provider,
-          config,
-        });
-
-        if (outcome.submitted) {
-          submitted += 1;
-        }
+      if (outcome.submitted) {
+        submitted += 1;
       }
     }
   }
 
   console.log(
-    `\nDone: ${scanned} quote attempts, ${opportunities} opportunities, ` +
+    `\nDone: ${scanned} quote attempts, ${opportunities} positive pinned estimates, ${quoteErrors} errors, ` +
       `${submitted} transaction submissions.`
   );
+  if (mainnet) console.log(`Fresh mainnet simulations passed: ${freshSimulations}.`);
+  await provider.destroy();
 }
 
 main()

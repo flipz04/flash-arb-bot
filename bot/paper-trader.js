@@ -1,12 +1,13 @@
 const fs = require("fs");
 const { ethers } = require("ethers");
 const config = require("./config");
-const { getEthUsdPrice, scanPair } = require("./scanner");
+const { scanPairs, checkMainnetExecutor } = require("./scanner");
 const { maybeExecute } = require("./executor");
+const { matchesHead, recentMainnetHeader, simulateWhileFresh } = require("./freshness");
 
-const EXPECTED_CHAIN_ID = 421614n;
 const TEST_DURATION_MS = 5 * 60 * 1000;
 const POLL_INTERVAL_MS = 8000;
+const PNL_DECIMALS = 36 + 18 + 12;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -19,7 +20,8 @@ async function main() {
     throw new Error("A valid CONTRACT_ADDRESS is required for full simulation.");
   }
 
-  const provider = new ethers.JsonRpcProvider(config.rpcUrl);
+  const mainnet = config.chainId === 42161n;
+  const provider = new ethers.JsonRpcProvider(config.rpcUrl, undefined, mainnet ? { cacheTimeout: -1 } : {});
   const summary = {
     mode: "PAPER_TRADING_ONLY",
     durationRequestedSeconds: 300,
@@ -33,22 +35,26 @@ async function main() {
     simulatedTradesPassed: 0,
     simulationFailures: 0,
     skippedCandidates: 0,
-    estimatedNetPnlUsd: 0,
+    estimatedNetPnlUsd: "0",
+    realizedPnlUsd: "0",
+    realizedFailedFeesUsd: "0",
     transactionsSubmitted: 0,
     trades: [],
     fatalError: null,
   };
+  let sumOfSuccessfulPaperEstimates = 0n;
 
   try {
     const network = await provider.getNetwork();
 
     console.log(`Connected chain ID: ${network.chainId}`);
 
-    if (network.chainId !== EXPECTED_CHAIN_ID) {
+    if (network.chainId !== config.chainId) {
       throw new Error(
-        `Wrong network. Expected 421614, got ${network.chainId}.`
+        `Wrong network. Expected ${config.chainId}, got ${network.chainId}.`
       );
     }
+    if (mainnet) await checkMainnetExecutor(provider, config.contractAddress);
 
     console.log("PAPER TRADING ONLY — no transactions will be submitted.");
     console.log("Test duration: five minutes.");
@@ -64,115 +70,91 @@ async function main() {
       summary.scanCycles += 1;
       console.log(`\n--- Scan cycle ${summary.scanCycles} ---`);
 
-      const ethUsdPrice = await getEthUsdPrice(provider);
-      const resultsByBlock = new Map();
-
-      for (const pair of config.pairs) {
-        try {
-          const results = await scanPair({
-            provider,
-            pair,
-            config,
-            ethUsdPrice,
-          });
-
-          summary.quoteAttempts += results.length;
-
-          for (const result of results) {
-            if (result.error) {
-              summary.quoteErrors += 1;
-              continue;
-            }
-
-            const block = String(result.quoteBlockNumber);
-
-            if (!resultsByBlock.has(block)) {
-              resultsByBlock.set(block, []);
-            }
-
-            resultsByBlock.get(block).push(result);
-          }
-        } catch (error) {
-          summary.quoteErrors += 1;
-          console.error(
-            `Route scan failed (${pair.label}):`,
-            error.shortMessage || error.message
-          );
+      try {
+        const quoted = mainnet ? await provider.getBlock("latest") : null;
+        if (mainnet && !quoted?.hash) throw new Error("Latest Arbitrum One header unavailable.");
+        const quoteBlockNumber = quoted?.number ?? await provider.getBlockNumber();
+        if (processedBlocks.has(quoteBlockNumber)) {
+          await sleep(Math.min(POLL_INTERVAL_MS, Math.max(0, end - Date.now())));
+          continue;
         }
-      }
 
-      for (const [block, results] of resultsByBlock) {
-        if (processedBlocks.has(block)) continue;
-
-        processedBlocks.add(block);
+        const results = await scanPairs({
+          provider, pairs: config.pairs, config, quoteBlockNumber, quoteBlockTimestamp: quoted?.timestamp,
+        });
+        processedBlocks.add(quoteBlockNumber);
         summary.uniqueBlocksProcessed += 1;
+        summary.quoteAttempts += results.length;
+        summary.quoteErrors += results.filter((result) => result.error).length;
 
-        const candidates = results
-          .filter(
-            (result) =>
-              result.isOpportunity &&
-              result.netProfitUsd !== null &&
-              result.netProfitUsd > 0
-          )
-          .sort((a, b) => b.netProfitUsd - a.netProfitUsd);
+        const fresh = !quoted || (matchesHead(quoted, await provider.getBlock("latest")) && recentMainnetHeader(quoted));
+        const candidates = fresh ? results.filter((result) => result.isOpportunity) : [];
 
         summary.positiveNetCandidates += candidates.length;
 
-        if (candidates.length === 0) continue;
+        if (candidates.length > 0) {
 
-        // Only simulate the best candidate in each block.
-        // This avoids counting competing routes as simultaneous trades.
-        const opportunity = candidates[0];
-        summary.skippedCandidates += candidates.length - 1;
+          // Only simulate the best candidate in each block.
+          // This avoids counting competing routes as simultaneous trades.
+          const opportunity = candidates[0];
+          summary.skippedCandidates += candidates.length - 1;
 
-        console.log(
-          `\nPaper trade candidate: ${opportunity.pair.label}`
-        );
-        console.log(`Block: ${block}`);
-        console.log(`Trade size: ${opportunity.tradeSizeHuman} WETH`);
-        console.log(
-          `Estimated net profit: $${opportunity.netProfitUsd.toFixed(4)}`
-        );
-
-        try {
-          const outcome = await maybeExecute({
-            opportunity,
-            provider,
-            config,
-          });
-
-          if (outcome.simulated && outcome.simulationPassed) {
-            summary.simulatedTradesPassed += 1;
-            summary.estimatedNetPnlUsd += opportunity.netProfitUsd;
-
-            summary.trades.push({
-              block: Number(block),
-              route: opportunity.pair.label,
-              tradeSize: opportunity.tradeSizeHuman,
-              estimatedGrossProfitUsd: opportunity.grossProfitUsd,
-              estimatedGasCostUsd: opportunity.gasCostUsd,
-              estimatedNetProfitUsd: opportunity.netProfitUsd,
-              result: "SIMULATION_PASSED",
-            });
-          } else {
-            summary.simulationFailures += 1;
-
-            summary.trades.push({
-              block: Number(block),
-              route: opportunity.pair.label,
-              tradeSize: opportunity.tradeSizeHuman,
-              estimatedNetProfitUsd: opportunity.netProfitUsd,
-              result: "SIMULATION_FAILED",
-              error: outcome.error || "Simulation did not pass.",
-            });
-          }
-        } catch (error) {
-          summary.simulationFailures += 1;
-          console.error(
-            "Paper trade simulation error:",
-            error.shortMessage || error.message
+          console.log(
+            `\nPaper trade candidate: ${opportunity.pair.label}`
           );
+          console.log(`Block: ${quoteBlockNumber}`);
+          console.log(`Trade size: ${opportunity.tradeSizeHuman} ${opportunity.pair.borrowedToken.symbol}`);
+          console.log(
+            `Estimated net profit: $${opportunity.netPnlUsd}`
+          );
+
+          try {
+            const simulate = () => maybeExecute({ opportunity, provider, config });
+            const checked = quoted ? await simulateWhileFresh({ provider, quoted, simulate })
+              : { fresh: true, outcome: await simulate() };
+            const outcome = checked.outcome ?? {};
+
+            if (checked.fresh && outcome.simulated && outcome.simulationPassed) {
+              summary.simulatedTradesPassed += 1;
+              sumOfSuccessfulPaperEstimates += ethers.parseUnits(opportunity.netPnlUsd, PNL_DECIMALS);
+
+              summary.trades.push({
+                block: quoteBlockNumber,
+                route: opportunity.pair.label,
+                tradeSize: opportunity.tradeSizeHuman,
+                estimatedGrossProfitUsd: opportunity.grossProfitUsd,
+                estimatedGasCostUsd: opportunity.gasCostUsd,
+                estimatedL2ExecutionCostUsd: opportunity.gasCosts.l2ExecutionCostUsd,
+                estimatedL1DataCostUsd: opportunity.gasCosts.l1DataCostUsd,
+                flashLoanPremium: ethers.formatUnits(
+                  opportunity.premium, opportunity.pair.borrowedToken.decimals
+                ),
+                estimatedNetProfitUsd: opportunity.netPnlUsd,
+                result: "SIMULATION_PASSED",
+              });
+            } else {
+              summary.simulationFailures += 1;
+
+              summary.trades.push({
+                block: quoteBlockNumber,
+                route: opportunity.pair.label,
+                tradeSize: opportunity.tradeSizeHuman,
+                estimatedNetProfitUsd: opportunity.netPnlUsd,
+                result: "SIMULATION_FAILED",
+                error: checked.fresh ? outcome.error || "Simulation did not pass." : "Quote lost freshness.",
+              });
+            }
+          } catch (error) {
+            summary.simulationFailures += 1;
+            console.error(
+              "Paper trade simulation error:",
+              error.shortMessage || error.message
+            );
+          }
         }
+      } catch (error) {
+        summary.quoteErrors += 1;
+        console.error("Block scan failed:", error.shortMessage || error.message);
       }
 
       const remaining = end - Date.now();
@@ -186,9 +168,7 @@ async function main() {
     throw error;
   } finally {
     summary.endedAt = new Date().toISOString();
-    summary.estimatedNetPnlUsd = Number(
-      summary.estimatedNetPnlUsd.toFixed(6)
-    );
+    summary.estimatedNetPnlUsd = ethers.formatUnits(sumOfSuccessfulPaperEstimates, PNL_DECIMALS);
 
     fs.writeFileSync(
       "paper-trading-summary.json",
@@ -204,8 +184,9 @@ async function main() {
     console.log(`Simulations passed: ${summary.simulatedTradesPassed}`);
     console.log(`Simulations failed: ${summary.simulationFailures}`);
     console.log(
-      `Estimated cumulative net P/L: $${summary.estimatedNetPnlUsd.toFixed(6)}`
+      `Sum of successful paper estimates: $${summary.estimatedNetPnlUsd}`
     );
+    console.log(`Realized net P/L: $${summary.realizedPnlUsd}`);
     console.log("Transactions submitted: 0");
     console.log("Summary saved: paper-trading-summary.json");
 

@@ -1,4 +1,6 @@
+
 const { ethers } = require("ethers");
+const { V2_ROUTER_ABI } = require("./abis");
 
 const MULTICALL3_ADDRESS =
   "0xca11bde05977b3631167028862be2a173976ca11";
@@ -19,6 +21,7 @@ const ALGEBRA_QUOTER_ABI = [
   "function quoteExactInputSingle(address tokenIn,address tokenOut,uint256 amountIn,uint160 limitSqrtPrice) returns (uint256 amountOut,uint16 fee)",
 ];
 
+const V2_INTERFACE = new ethers.Interface(V2_ROUTER_ABI);
 const V3_INTERFACE = new ethers.Interface(V3_QUOTER_ABI);
 const ALGEBRA_INTERFACE = new ethers.Interface(ALGEBRA_QUOTER_ABI);
 const MULTICALL_INTERFACE = new ethers.Interface(MULTICALL3_ABI);
@@ -60,6 +63,16 @@ function cachedContract(provider, address, abi, type) {
 }
 
 function encodeQuote(request) {
+  if (request.kind === "V2") {
+    return {
+      target: request.router,
+      allowFailure: true,
+      callData: V2_INTERFACE.encodeFunctionData("getAmountsOut", [
+        request.amountIn, [request.tokenIn, request.tokenOut],
+      ]),
+    };
+  }
+
   if (request.kind === "V3") {
     return {
       target: request.quoter,
@@ -97,6 +110,10 @@ function encodeQuote(request) {
 }
 
 function decodeQuote(request, returnData) {
+  if (request.kind === "V2") {
+    return V2_INTERFACE.decodeFunctionResult("getAmountsOut", returnData)[0][1];
+  }
+
   if (request.kind === "V3") {
     const decoded = V3_INTERFACE.decodeFunctionResult(
       "quoteExactInputSingle",
@@ -120,6 +137,10 @@ function decodeQuote(request, returnData) {
 
 async function quoteOne(provider, request, blockTag) {
   try {
+    if (request.kind === "V2") {
+      return await quoteLeg(provider, request, request.tokenIn, request.amountIn, blockTag);
+    }
+
     const contract = request.kind === "V3"
       ? cachedContract(
           provider,
@@ -181,25 +202,33 @@ async function quoteOne(provider, request, blockTag) {
 async function mapWithLimit(items, limit, mapper) {
   const results = new Array(items.length);
   let nextIndex = 0;
+  let failed = false;
 
   async function worker() {
-    while (true) {
+    while (!failed) {
       const index = nextIndex++;
 
       if (index >= items.length) {
         return;
       }
 
-      results[index] = await mapper(items[index], index);
+      try {
+        results[index] = await mapper(items[index], index);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     }
   }
 
-  await Promise.all(
+  const workers = await Promise.allSettled(
     Array.from(
       { length: Math.min(limit, items.length) },
       () => worker()
     )
   );
+  const rejection = workers.find(({ status }) => status === "rejected");
+  if (rejection) throw rejection.reason;
 
   return results;
 }
@@ -208,7 +237,9 @@ async function quoteMany(
   provider,
   requests,
   blockTag,
-  batchSize = 4
+  batchSize = 4,
+  allowFallback = true,
+  batchConcurrency = 1
 ) {
   if (!Array.isArray(requests)) {
     throw new Error("quoteMany expects an array of requests.");
@@ -217,6 +248,9 @@ async function quoteMany(
   if (!Number.isInteger(batchSize) || batchSize < 1) {
     throw new Error("batchSize must be a positive integer.");
   }
+  if (!Number.isInteger(batchConcurrency) || batchConcurrency < 1 || batchConcurrency > 3) {
+    throw new Error("batchConcurrency must be an integer from 1 to 3.");
+  }
 
   if (requests.length === 0) {
     return [];
@@ -224,14 +258,7 @@ async function quoteMany(
 
   const results = new Array(requests.length).fill(null);
 
-  for (
-    let offset = 0;
-    offset < requests.length;
-    offset += batchSize
-  ) {
-    const end = Math.min(offset + batchSize, requests.length);
-    const batch = requests.slice(offset, end);
-
+  async function quoteBatch(batch, offset) {
     try {
       const calls = batch.map(encodeQuote);
 
@@ -241,13 +268,7 @@ async function quoteMany(
       );
 
       const rawResult = await withTimeout(
-        provider.call(
-          {
-            to: MULTICALL3_ADDRESS,
-            data: callData,
-          },
-          blockTag
-        ),
+        provider.call({ to: MULTICALL3_ADDRESS, data: callData, blockTag }),
         MULTICALL_TIMEOUT_MS,
         "Multicall"
       );
@@ -275,8 +296,21 @@ async function quoteMany(
         }
       }
     } catch (batchError) {
+      const upstreamError = batchError.info?.error?.message ?? batchError.message;
+      if (/out of gas|gas required exceeds allowance|exceeds block gas limit/i.test(upstreamError)) {
+        // A heavy quoter can exhaust the aggregate call's gas allowance.
+        // Split only for explicit gas exhaustion and keep every retry at the
+        // source block. A single exhausted quote remains unavailable.
+        if (batch.length > 1) {
+          const midpoint = Math.floor(batch.length / 2);
+          await quoteBatch(batch.slice(0, midpoint), offset);
+          await quoteBatch(batch.slice(midpoint), offset + midpoint);
+        }
+        return;
+      }
+      if (!allowFallback) throw batchError;
       console.warn(
-        "Multicall failed or timed out; starting individual quote fallback:",
+        "Multicall failed; using bounded individual quote fallback:",
         batchError.shortMessage || batchError.message
       );
 
@@ -291,6 +325,10 @@ async function quoteMany(
       }
     }
   }
+
+  const offsets = Array.from({ length: Math.ceil(requests.length / batchSize) }, (_, index) => index * batchSize);
+  await mapWithLimit(offsets, batchConcurrency, (offset) =>
+    quoteBatch(requests.slice(offset, offset + batchSize), offset));
 
   return results;
 }
@@ -346,6 +384,16 @@ async function quoteLeg(
   amountIn,
   blockTag
 ) {
+  if (leg.kind === "V2") {
+    const router = cachedContract(provider, leg.router, V2_ROUTER_ABI, "v2");
+    const amounts = await withTimeout(
+      router.getAmountsOut(amountIn, [tokenIn, leg.tokenOut], { blockTag }),
+      INDIVIDUAL_TIMEOUT_MS,
+      "Individual V2 quote"
+    );
+    return amounts[1];
+  }
+
   if (leg.kind === "V3") {
     if (!leg.quoter) {
       throw new Error("V3 leg is missing its quoter address.");
@@ -381,8 +429,11 @@ async function quoteLeg(
 }
 
 module.exports = {
+  MULTICALL3_ADDRESS,
+  MULTICALL_INTERFACE,
   quoteV3,
   quoteAlgebra,
   quoteLeg,
   quoteMany,
+  mapWithLimit,
 };
