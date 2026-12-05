@@ -1,0 +1,48 @@
+name: Arbitrum Live Trading
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arbitrum-direct-mainnet
+  cancel-in-progress: false
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: recovered-patchy
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run compile
+
+      - name: Verify existing executor
+        env:
+          ARBITRUM_RPC_URL: https://arb1.arbitrum.io/rpc
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+          MAINNET_CONTRACT_ADDRESS: ${{ vars.MAINNET_CONTRACT_ADDRESS }}
+        run: |
+          node scripts/deploy-uni-v3-flash-swap.js --verify "$MAINNET_CONTRACT_ADDRESS"
+
+      - name: Run live arbitrage watcher
+        env:
+          ARBITRUM_RPC_URL: https://arb1.arbitrum.io/rpc
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+          MAINNET_CONTRACT_ADDRESS: ${{ vars.MAINNET_CONTRACT_ADDRESS }}
+          ARBITRUM_UNI_V3_FLASH_SWAP: "true"
+          ARBITRUM_LIVE_SUBMISSION: "true"
+        run: node scripts/event-triggered-scan.js --watch 1200
