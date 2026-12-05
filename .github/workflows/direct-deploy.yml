@@ -1,0 +1,45 @@
+name: Deploy Arbitrum Direct Executor
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arbitrum-direct-mainnet
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: recovered-patchy
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run compile
+
+      - name: Deploy or verify executor
+        shell: bash
+        env:
+          ARBITRUM_RPC_URL: https://arb1.arbitrum.io/rpc
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+          EXISTING_EXECUTOR: ${{ vars.MAINNET_CONTRACT_ADDRESS }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$EXISTING_EXECUTOR" ]]; then
+            node scripts/deploy-uni-v3-flash-swap.js --verify "$EXISTING_EXECUTOR"
+          else
+            node scripts/deploy-uni-v3-flash-swap.js --deploy
+          fi
