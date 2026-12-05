@@ -1,0 +1,72 @@
+name: Verify Arbitrum Wallet
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: recovered-patchy
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Verify wallet address and balance
+        env:
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          const { ethers } = require("ethers");
+
+          async function main() {
+            const key = (process.env.PRIVATE_KEY || "").trim();
+
+            if (!/^(0x)?[a-fA-F0-9]{64}$/.test(key)) {
+              throw new Error("Invalid private key format");
+            }
+
+            const wallet = new ethers.Wallet(
+              key.startsWith("0x") ? key : "0x" + key
+            );
+
+            const provider = new ethers.JsonRpcProvider(
+              "https://arb1.arbitrum.io/rpc"
+            );
+
+            try {
+              const network = await provider.getNetwork();
+
+              if (network.chainId !== 42161n) {
+                throw new Error("Incorrect network");
+              }
+
+              const balance = await provider.getBalance(wallet.address);
+
+              console.log("Network: Arbitrum One");
+              console.log("Wallet address:", wallet.address);
+              console.log("ETH balance:", ethers.formatEther(balance));
+              console.log("Private key format: VALID");
+            } finally {
+              provider.destroy();
+            }
+          }
+
+          main().catch(() => {
+            console.error("Wallet verification failed.");
+            process.exitCode = 1;
+          });
+          NODE
