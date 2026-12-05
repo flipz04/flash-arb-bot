@@ -1,0 +1,59 @@
+name: Arbitrum direct executor launch
+
+on:
+  push:
+    branches: [codex-arbitrage-rebuild]
+    paths: [.github/workflows/arbitrum-direct-launch.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arbitrum-direct-mainnet
+  cancel-in-progress: false
+
+jobs:
+  launch:
+    if: github.ref == 'refs/heads/codex-arbitrage-rebuild' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      ARBITRUM_RPC_URL: https://arb1.arbitrum.io/rpc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm run compile
+      - name: Deploy or verify executor
+        id: executor
+        shell: bash
+        env:
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+          EXISTING_EXECUTOR: ${{ vars.MAINNET_CONTRACT_ADDRESS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PRIVATE_KEY" ]]; then
+            echo "Missing repository secret PRIVATE_KEY"
+            exit 1
+          fi
+          if [[ -n "$EXISTING_EXECUTOR" ]]; then
+            node scripts/deploy-uni-v3-flash-swap.js --verify "$EXISTING_EXECUTOR" | tee "$RUNNER_TEMP/executor-address.txt"
+          else
+            node scripts/deploy-uni-v3-flash-swap.js --deploy | tee "$RUNNER_TEMP/executor-address.txt"
+          fi
+          address=$(sed -nE 's/^MAINNET_CONTRACT_ADDRESS=(0x[0-9a-fA-F]{40})$/\1/p' "$RUNNER_TEMP/executor-address.txt")
+          [[ "$address" =~ ^0x[0-9a-fA-F]{40}$ ]]
+          echo "address=$address" >> "$GITHUB_OUTPUT"
+      - name: Launch guarded watcher
+        env:
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+          MAINNET_CONTRACT_ADDRESS: ${{ steps.executor.outputs.address }}
+          ARBITRUM_UNI_V3_FLASH_SWAP: 'true'
+          ARBITRUM_LIVE_SUBMISSION: 'true'
+        run: node scripts/event-triggered-scan.js --watch 1200
