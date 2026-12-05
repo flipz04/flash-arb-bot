@@ -1,5 +1,4 @@
-
-name: Arbitrum 20-Minute Fork Simulation
+name: Arbitrum Six-Minute Fork Simulation
 
 on:
   workflow_dispatch:
@@ -13,10 +12,8 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Checkout working-bot branch
+      - name: Checkout selected branch
         uses: actions/checkout@v4
-        with:
-          ref: working-bot
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -30,7 +27,7 @@ jobs:
       - name: Compile smart contracts
         run: npm run compile
 
-      - name: Run 20-minute Arbitrum fork simulation
+      - name: Run six-minute Arbitrum fork simulation
         env:
           ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
           FORK_ARBITRUM: "true"
