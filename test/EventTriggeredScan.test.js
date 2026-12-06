@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { ethers } = require("ethers");
+const { buildWatcherRoutes, UNISWAP_V3 } = require("../bot/mainnet-routes");
 const { evaluateDelay, focusedRoutes, affectedRoutes, matchesHead, rankCandidatesByNet } = require("../scripts/event-triggered-scan");
 const { simulateWhileFresh } = require("../bot/freshness");
 
@@ -27,6 +28,17 @@ describe("Read-only event scan", function () {
     assert.deepEqual(affectedRoutes(routes, [pancake100, pancake500]), routes);
     assert.deepEqual(affectedRoutes(routes, [pancake100, primary]), routes);
     assert.deepEqual(affectedRoutes(routes, [ethers.ZeroAddress]), []);
+  });
+
+  it("funds each expanded market from Uniswap and isolates affected markets", function () {
+    const routes = buildWatcherRoutes(true);
+    assert.deepEqual(routes.map(({ intermediateToken }) => intermediateToken.symbol), ["USDC", "WBTC", "USD₮0"]);
+    assert.ok(routes.every(({ legOut }) => legOut.factory === UNISWAP_V3.factory));
+    const [, btc, usdt] = routes;
+    assert.deepEqual(affectedRoutes(routes, [btc.legBack.pools[100]]), [btc]);
+    assert.deepEqual(affectedRoutes(routes, [btc.legOut.pools[500], usdt.legBack.pools[100]]), [btc, usdt]);
+    const aave = buildWatcherRoutes();
+    assert.equal(affectedRoutes(aave, [btc.legBack.pools[100]]).length, 2);
   });
 
   it("rejects stale heads and a same-height reorg", function () {
