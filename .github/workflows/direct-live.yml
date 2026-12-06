@@ -13,7 +13,7 @@ concurrency:
 jobs:
   trade:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v4
@@ -45,4 +45,4 @@ jobs:
           MAINNET_CONTRACT_ADDRESS: ${{ vars.MAINNET_CONTRACT_ADDRESS }}
           ARBITRUM_UNI_V3_FLASH_SWAP: "true"
           ARBITRUM_LIVE_SUBMISSION: "true"
-        run: node scripts/event-triggered-scan.js --watch 1200
+        run: node scripts/event-triggered-scan.js --watch 600
