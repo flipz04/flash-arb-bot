@@ -12,42 +12,21 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
 
-      - name: Install dependencies
-        run: npm ci
+      - run: npm ci
+      - run: npm run compile
 
-      - name: Compile contracts
-        run: npm run compile
-
-      - name: Check Arbitrum RPC
+      - name: Expanded market watcher
         env:
           ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
-        run: |
-          node -e '
-          const { JsonRpcProvider } = require("ethers");
-          async function main() {
-            if (!process.env.ARBITRUM_RPC_URL) {
-              throw new Error("Missing ARBITRUM_RPC_URL secret");
-            }
-            const provider = new JsonRpcProvider(process.env.ARBITRUM_RPC_URL);
-            const network = await provider.getNetwork();
-            if (network.chainId !== 42161n) {
-              throw new Error(`Wrong chain: ${network.chainId}`);
-            }
-            console.log("Arbitrum mainnet RPC verified.");
-            console.log("Block:", await provider.getBlockNumber());
-            console.log("This workflow has not submitted any transactions.");
-          }
-          main().catch(e => {
-            console.error(e);
-            process.exit(1);
-          });
-          '
+          ARBITRUM_WS_URL: ${{ secrets.ARBITRUM_WS_URL }}
+          ARBITRUM_QUOTE_ON_WS: "true"
+          ARBITRUM_UNI_V3_FLASH_SWAP: "true"
+          ARBITRUM_LIVE_SUBMISSION: "false"
+        run: node scripts/event-triggered-scan.js --watch 300
