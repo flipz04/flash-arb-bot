@@ -45,6 +45,44 @@ const MARKET_PAIRS = [
   [{ symbol: "LINK", address: "0xf97f4df75117a78c1a5a0dbb814af92458539fb4", decimals: 18 }, [500, 3000]],
 ];
 
+// Factory and liquidity checked on Arbitrum One at block 530640613.
+const WATCH_MARKETS = [
+  ["USDC", "0xC6962004f452bE9203591991D15f6b388e09E8D0", {
+    100: "0x7fCDC35463E3770c2fB992716Cd070B63540b947",
+    500: "0xd9e2a1a61B6E61b275cEc326465d417e52C1b95c",
+  }],
+  ["WBTC", "0x2f5e87C9312fa29aed5c179E456625D79015299c", {
+    100: "0x4bfc22A4dA7f31F8a912a79A7e44a822398b4390",
+  }],
+  ["USD₮0", "0x641C00A822e8b671738d32a431a4Fb6074E5c79d", {
+    100: "0x389938CF14Be379217570D8e4619E51fBDafaa21",
+  }],
+];
+
+function buildWatcherRoutes(direct = false, expanded = true) {
+  return WATCH_MARKETS.slice(0, expanded ? WATCH_MARKETS.length : 1).flatMap(([symbol, uni, cake]) => {
+    const [intermediateToken] = MARKET_PAIRS.find(([token]) => token.symbol === symbol);
+    const withPools = (venue, pools) => ({
+      ...venue,
+      pools,
+      v3FeeTiers: Object.keys(pools).map(Number),
+    });
+    const out = withPools(UNISWAP_V3, { 500: uni });
+    const back = withPools(PANCAKE_V3, cake);
+    const directions = direct ? [[out, back]] : [[out, back], [back, out]];
+    // Keep the established paper/replay order for USDC.
+    if (directions.length === 2) directions.reverse();
+    return directions.map(([legOut, legBack]) => ({
+      label: `WETH/${symbol} ${legOut.name} → ${legBack.name}`,
+      borrowedToken: WETH,
+      intermediateToken,
+      legOut: { ...legOut, tokenOut: intermediateToken.address },
+      legBack: { ...legBack, tokenOut: WETH.address },
+      tradeSizes: parseMainnetTradeSizes(),
+    }));
+  });
+}
+
 function parseMainnetTradeSizes(value = "0.05,0.25,1") {
   const sizes = new Map();
   for (const rawSize of value.split(",")) {
@@ -86,4 +124,4 @@ function buildMainnetRoutes(tradeSizes = parseMainnetTradeSizes()) {
   });
 }
 
-module.exports = { parseMainnetTradeSizes, buildMainnetRoutes, UNISWAP_V3, CAMELOT, V2_VENUES, WEETH };
+module.exports = { buildWatcherRoutes, parseMainnetTradeSizes, buildMainnetRoutes, UNISWAP_V3, CAMELOT, V2_VENUES, WEETH };
