@@ -2,7 +2,7 @@ const { performance } = require("node:perf_hooks");
 const { setTimeout: sleep } = require("node:timers/promises");
 const { ethers } = require("ethers");
 const { FLASH_ARB_EXECUTOR_ABI } = require("../bot/abis");
-const { buildMainnetRoutes, UNISWAP_V3 } = require("../bot/mainnet-routes");
+const { buildMainnetRoutes, buildWatcherRoutes } = require("../bot/mainnet-routes");
 const { buildParams } = require("../bot/executor");
 const {
   scanPairs, scanTradeSize, getEthUsdPrice, checkMainnetExecutor, MAINNET_MIN_PROFIT_USD, minimumWethNetWei,
@@ -14,11 +14,6 @@ const { createRoundTripQuotes } = require("./round-trip-quotes");
 const POOL = "0xC6962004f452bE9203591991D15f6b388e09E8D0";
 const SWAP = ethers.id("Swap(address,address,int256,int256,uint160,uint128,int24)");
 const PANCAKE_SWAP = ethers.id("Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)");
-const PANCAKE_POOLS = new Map([
-  ["0x7fcdc35463e3770c2fb992716cd070b63540b947", 100],
-  ["0xd9e2a1a61b6e61b275cec326465d417e52c1b95c", 500],
-]);
-const WATCH_POOLS = [POOL, ...PANCAKE_POOLS.keys()];
 const NODE = "0x00000000000000000000000000000000000000C8";
 const FIXTURE = "0x000000000000000000000000000000000000a4b1";
 const SENDER = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
@@ -34,30 +29,21 @@ const CASES = [
 const MODELED_FAILED_L2_GAS = 642511n;
 
 function focusedRoutes(uniV3FlashSwap = false) {
-  return buildMainnetRoutes()
-    .filter(({ intermediateToken, legOut, legBack }) =>
-      intermediateToken.symbol === "USDC" &&
-      (!uniV3FlashSwap || legOut.router === UNISWAP_V3.router) &&
-      [legOut.name, legBack.name].includes("PancakeSwap V3") &&
-      [legOut.name, legBack.name].includes("Uniswap V3"))
-    .map(({ legOut, legBack, ...pair }) => ({
-      ...pair,
-      legOut: legOut.name === "Uniswap V3" ? { ...legOut, v3FeeTiers: [500] } : legOut,
-      legBack: legBack.name === "Uniswap V3" ? { ...legBack, v3FeeTiers: [500] } : legBack,
-    }));
+  return buildWatcherRoutes(uniV3FlashSwap, false);
 }
 
 function affectedRoutes(pairs, addresses) {
-  const pools = new Set(addresses.map((address) => address.toLowerCase()));
-  if (pools.has(POOL.toLowerCase())) return pairs;
-  const fees = new Set([...pools].map((address) => PANCAKE_POOLS.get(address)).filter(Boolean));
-  if (!fees.size) return [];
-  const affectedLeg = (leg) => leg.name === "PancakeSwap V3"
-    ? { ...leg, v3FeeTiers: leg.v3FeeTiers.filter((fee) => fees.has(fee)) }
-    : leg;
-  return pairs.map((pair) => ({
-    ...pair, legOut: affectedLeg(pair.legOut), legBack: affectedLeg(pair.legBack),
-  })).filter((pair) => pair.legOut.v3FeeTiers.length && pair.legBack.v3FeeTiers.length);
+  const changed = new Set(addresses.map((address) => address.toLowerCase()));
+  const touched = (leg) => leg.v3FeeTiers.filter((fee) => changed.has(leg.pools[fee].toLowerCase()));
+  return pairs.flatMap((pair) => {
+    const outFees = touched(pair.legOut);
+    const backFees = touched(pair.legBack);
+    if (!outFees.length && !backFees.length) return [];
+    if ((outFees.length && pair.legOut.v3FeeTiers.length === 1) ||
+        (backFees.length && pair.legBack.v3FeeTiers.length === 1)) return [pair];
+    const narrow = (leg, fees) => fees.length ? { ...leg, v3FeeTiers: fees } : leg;
+    return [{ ...pair, legOut: narrow(pair.legOut, outFees), legBack: narrow(pair.legBack, backFees) }];
+  });
 }
 
 function evaluateDelay(candidate, params, feeWei, failedFeeWei, price) {
@@ -159,8 +145,6 @@ async function rankCandidatesByNet(rows, priceCandidate, isCurrent, minimumNet =
   let best = null;
   let attempted = 0;
   const errors = [];
-  // This focused watcher borrows WETH for every route. After-premium
-  // surplus is an exact upper bound on that route's net WETH.
   for (const candidate of contenders) {
     if (!isCurrent() || (best?.prepared.qualifies && candidate.grossProfit <= best.prepared.netWei)) break;
     attempted++;
@@ -233,6 +217,8 @@ async function watch(provider, pairs, seconds, feed, {
   let duplicates = 0;
   let supersededInFlight = 0;
   let skippedReturnQuotes = 0;
+  const watchPools = new Set(pairs.flatMap(({ legOut, legBack }) =>
+    [legOut, legBack].flatMap((leg) => Object.values(leg.pools).map((pool) => pool.toLowerCase()))));
   const quoteOptions = { spotScreen, batchInputs, uniV3FlashSwap };
   const roundTripQuotes = roundTripArtifact && createRoundTripQuotes(provider, roundTripArtifact, quoteOptions);
   const feedRoundTripQuotes = roundTripArtifact && feed && quoteOnFeed &&
@@ -242,8 +228,6 @@ async function watch(provider, pairs, seconds, feed, {
 
   async function decide(event) {
     const decisionStart = performance.now();
-    // The event selects the market. Quote the current head, not the older
-    // event block, and fail closed when the head changes during preparation.
     const quoteProvider = quoteOnFeed && event.feed === "websocket" ? feed : provider;
     let number = Math.max(event.block, feedHead);
     let headRpcMs = null;
@@ -257,7 +241,7 @@ async function watch(provider, pairs, seconds, feed, {
       }
       number = head.number;
     }
-    const selected = number === event.block ? affectedRoutes(pairs, event.addresses) : pairs;
+    const selected = affectedRoutes(pairs, event.addresses);
     const isCurrent = () => number >= Math.max(feedHead, newestEvent);
     let result;
     try {
@@ -284,7 +268,6 @@ async function watch(provider, pairs, seconds, feed, {
     let freshnessRpcMs = preflightHead ? performance.now() - freshnessStart : 0;
     const preparationStart = performance.now();
     const minimumNet = minimumWethNetWei(result.price);
-    // A direct quote needs a deployed compatible target for an all-in Nitro estimate.
     const selection = (!uniV3FlashSwap || contractAddress) &&
       recentMainnetHeader(result.header) && result.rows.some((row) => row.grossProfit > minimumNet) &&
       matchesHead(result.header, preflightHead, Math.max(feedHead, newestEvent))
@@ -328,8 +311,6 @@ async function watch(provider, pairs, seconds, feed, {
       ]);
       if (nonce === confirmedNonce && matchesHead(result.header, head, Math.max(feedHead, newestEvent)) &&
           recentMainnetHeader(result.header)) {
-        // A fee rise may delay inclusion. Use no tip and cap the entire
-        // transaction fee at the amount already protected by minProfit.
         const raw = await signer.signTransaction({
           ...transaction, chainId: 42161n, type: 2, nonce, value: 0n,
           gasLimit: costs.gasEstimate, maxFeePerGas: costs.baseFee, maxPriorityFeePerGas: 0n,
@@ -337,7 +318,6 @@ async function watch(provider, pairs, seconds, feed, {
         const sendHead = await provider.getBlock("latest");
         if (matchesHead(result.header, sendHead, Math.max(feedHead, newestEvent)) &&
             recentMainnetHeader(result.header)) {
-          // Stop after the first attempt, including an ambiguous RPC response.
           submissionAttempted = true;
           const hash = ethers.keccak256(raw);
           emit("submission-attempt", { hash, block: result.header.number, maximumFee });
@@ -365,7 +345,8 @@ async function watch(provider, pairs, seconds, feed, {
       headRpcMs, quoteMs: result.quoteMs, quoteStagesMs: result.timings, eventMatches,
       preparationMs, freshnessRpcMs,
       decisionMs: performance.now() - event.observed,
-      fresh, superseded, quoteCount: result.rows.length - spotPruned, spotPruned, affectedPools: event.addresses,
+      fresh, superseded, markets: [...new Set(selected.map(({ intermediateToken }) => intermediateToken.symbol))],
+      quoteCount: result.rows.length - spotPruned, spotPruned, affectedPools: event.addresses,
       signingMs: null, submissionMs: null, inclusionMs: null,
       quoteFailures: result.rows.filter((row) => row.error).length,
       positiveAfterFunding,
@@ -415,7 +396,7 @@ async function watch(provider, pairs, seconds, feed, {
   function enqueue(logs, type, pollAndLogsMs = null) {
     if (performance.now() >= stop) return;
     const relevant = logs.filter((log) => !log.removed && log.blockNumber >= newestEvent &&
-      WATCH_POOLS.some((pool) => pool.toLowerCase() === log.address.toLowerCase()));
+      watchPools.has(log.address.toLowerCase()));
     if (!relevant.length) return;
     const block = Math.max(...relevant.map((log) => log.blockNumber));
     const addresses = relevant.filter((log) => log.blockNumber === block).map((log) => log.address.toLowerCase());
@@ -432,12 +413,15 @@ async function watch(provider, pairs, seconds, feed, {
     const replaced = pending && pending.block < block ? 1 : 0;
     const skipped = older + replaced + (pending?.skipped ?? 0);
     coalesced += older + replaced;
-    pending = { block, hash, addresses: [...newestPools], skipped, feed: type, pollAndLogsMs,
+    const affected = new Set([
+      ...(pending?.addresses ?? []), ...newestPools, ...relevant.map(({ address }) => address.toLowerCase()),
+    ]);
+    pending = { block, hash, addresses: [...affected], skipped, feed: type, pollAndLogsMs,
       observed: performance.now(), wallMs: Date.now() };
     work();
   }
 
-  const filter = { address: WATCH_POOLS, topics: [[SWAP, PANCAKE_SWAP]] };
+  const filter = { address: [...watchPools], topics: [[SWAP, PANCAKE_SWAP]] };
   const onSwap = (log) => enqueue([log], "websocket");
   const onHead = (number) => { feedHead = Math.max(feedHead, number); };
   let usingFeed = Boolean(feed);
@@ -464,8 +448,6 @@ async function watch(provider, pairs, seconds, feed, {
       }
     }
   } finally {
-    // main owns the socket. Closing it releases the subscriptions together,
-    // without racing ethers' fire-and-forget unsubscribe requests.
     await worker;
     emit("watch-summary", {
       coalesced, duplicates, supersededInFlight, skippedReturnQuotes,
@@ -489,6 +471,7 @@ async function main() {
       if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) throw new Error("Watch duration must be 1–3600 seconds.");
       if (process.env.ARBITRUM_WS_URL) {
         feed = new ethers.WebSocketProvider(process.env.ARBITRUM_WS_URL, undefined, { cacheTimeout: -1 });
+        feed.websocket.on?.("error", () => {});
         let timer;
         try {
           const network = await Promise.race([
@@ -524,7 +507,7 @@ async function main() {
       const roundTripArtifact = spotScreen || batchInputs || process.env.ARBITRUM_SINGLE_CALL_QUOTES === "true"
         ? require("../artifacts/contracts/research/RoundTripQuoter.sol/RoundTripQuoter.json")
         : null;
-      await watch(provider, focusedRoutes(uniV3FlashSwap), seconds, feed, {
+      await watch(provider, buildWatcherRoutes(uniV3FlashSwap), seconds, feed, {
         quoteOnFeed: process.env.ARBITRUM_QUOTE_ON_WS === "true",
         useLatestGate: process.env.ARBITRUM_USE_LATEST_GATE === "true",
         contractAddress, roundTripArtifact, spotScreen, batchInputs, uniV3FlashSwap, signer,
