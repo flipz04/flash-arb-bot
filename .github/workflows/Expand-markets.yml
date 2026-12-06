@@ -1,0 +1,96 @@
+name: Expand Market Coverage
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  expand:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: expanded-market-coverage
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Expand scanner
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("scripts/event-triggered-scan.js")
+          s = p.read_text()
+
+          def replace(old, new):
+              global s
+              if s.count(old) != 1:
+                  raise RuntimeError("Unexpected source: " + old)
+              s = s.replace(old, new, 1)
+
+          replace(
+              "async function watch(provider, pairs, seconds, feed, {",
+              """function expandedRoutes() {
+            return buildMainnetRoutes().filter(
+              ({ legOut }) => legOut.router === UNISWAP_V3.router
+            );
+          }
+
+          async function watch(provider, pairs, seconds, feed, {"""
+          )
+
+          replace(
+              "const selected = number === event.block ? affectedRoutes(pairs, event.addresses) : pairs;",
+              "const selected = pairs;"
+          )
+
+          replace(
+              "const relevant = logs.filter((log) => !log.removed && log.blockNumber >= newestEvent &&\n      WATCH_POOLS.some((pool) => pool.toLowerCase() === log.address.toLowerCase()));",
+              "const relevant = logs.filter((log) => !log.removed && log.blockNumber >= newestEvent);"
+          )
+
+          replace(
+              "const filter = { address: WATCH_POOLS, topics: [[SWAP, PANCAKE_SWAP]] };",
+              "const filter = { topics: [[SWAP, PANCAKE_SWAP]] };"
+          )
+
+          replace(
+              "const spotScreen = uniV3FlashSwap || process.env.ARBITRUM_V3_SPOT_SCREEN === \"true\";",
+              "const spotScreen = false;"
+          )
+
+          replace(
+              "const batchInputs = uniV3FlashSwap || process.env.ARBITRUM_BATCH_QUOTE_INPUTS === \"true\";",
+              "const batchInputs = false;"
+          )
+
+          replace(
+              "await watch(provider, focusedRoutes(uniV3FlashSwap), seconds, feed, {",
+              """const routes = uniV3FlashSwap
+                  ? expandedRoutes()
+                  : focusedRoutes();
+
+                console.log("Expanded routes:", routes.map(r => r.label));
+
+                await watch(provider, routes, Math.min(seconds, 600), feed, {"""
+          )
+
+          p.write_text(s)
+          PY
+
+      - name: Check syntax
+        run: node --check scripts/event-triggered-scan.js
+
+      - name: Commit expanded scanner
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add scripts/event-triggered-scan.js
+          git commit -m "Expand direct arbitrage market coverage"
+          git push origin HEAD:expanded-market-coverage
