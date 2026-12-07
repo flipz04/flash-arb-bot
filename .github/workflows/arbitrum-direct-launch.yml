@@ -55,6 +55,7 @@ jobs:
       - name: Launch guarded watcher
         env:
           PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+          ARBITRUM_WS_URL: ${{ secrets.ARBITRUM_WS_URL }}
           MAINNET_CONTRACT_ADDRESS: ${{ steps.executor.outputs.address }}
           ARBITRUM_UNI_V3_FLASH_SWAP: 'true'
           ARBITRUM_LIVE_SUBMISSION: 'true'
